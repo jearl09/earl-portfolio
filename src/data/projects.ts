@@ -187,7 +187,7 @@ export const projects: Project[] = [
   },
   {
     id: "company-brain",
-    group: "client",
+    group: "experiment",
     kind: "web",
     title: "Company Brain",
     category: "Data Visualization / Interaction Design",
@@ -200,9 +200,9 @@ export const projects: Project[] = [
     link: { href: "https://company-brain-beige.vercel.app/", label: "Open demo" },
     caseStudy: {
       overview: [
-        "Built for BWG, a group with four operating companies. Someone who has never seen the company can open it and read the structure in seconds: the head office at the top, each company drawn as a building that matches what it does, footpaths for ownership, orange cables for projects that run on the shared office server, and a services district of every outside account the business relies on, each with a health light.",
+        "A personal tool for keeping track of a group of companies and every project inside it. Someone who has never seen the group can open it and read the structure in seconds: the head office at the top, each company drawn as a building that matches what it does, footpaths for ownership, orange cables for projects that run on a shared office server, and a services district of every outside account the business relies on, each with a health light.",
         "Clicking a building opens its office. Every project is a desk, and the figurines at it show status: typing means in progress, a red \"!\" means blocked, a trophy means done, a dust sheet means not started. Stat cards, a blockers list, search and filters sit on top so a stalled project or a broken account is noticed before something fails.",
-        "The public build runs on fictional demo data; the real map is served only inside the company's network.",
+        "The public build runs on fictional demo data. A private copy of the JSON with real companies in it is git-ignored and only ever loads locally.",
       ],
       howItWorks: [
         "Everything is generated from one editable JSON file. Adding a company, project, person or account there updates the map, and a refresh script pulls each project's latest git commit in as its latest update.",
@@ -211,7 +211,7 @@ export const projects: Project[] = [
         "Selecting anything dims the rest of the map and lights the accounts it depends on with travelling dots. Keyboard shortcuts for search, blockers and back; nothing moves under reduced motion.",
       ],
       stack: ["React 18", "TypeScript", "Vite", "Inline SVG", "simple-icons", "Vercel"],
-      role: ["Sole developer. Designed the data model and the visual language, wrote the renderer, router and refresh script, and set up the demo-only public build."],
+      role: ["Solo project. Designed the data model and the visual language, wrote the renderer, router and refresh script, and set up the demo-only public build."],
     },
   },
   {
