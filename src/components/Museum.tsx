@@ -81,7 +81,8 @@ export const Museum = ({ className }: MuseumProps) => {
     h.setFocused(true);
     handleRef.current = h;
     // frame time probe: `__museumFrameMs()` in the console reports ms of work per frame
-    const w = window as unknown as { __museumFrameMs?: () => number; __museumScene?: () => string; __museumState?: () => MuseumState };
+    const w = window as unknown as { __museumFrameMs?: () => number; __museumScene?: () => string; __museumState?: () => MuseumState; __museum?: MuseumHandle };
+    w.__museum = h;
     w.__museumFrameMs = () => h.frameMs();
     w.__museumScene = () => h.scenePng();
     w.__museumState = () => ({ ...h.state });
