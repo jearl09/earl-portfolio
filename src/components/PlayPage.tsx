@@ -45,7 +45,7 @@ export const PlayPage = () => {
           <div className="flex shrink-0 items-end justify-between gap-6 border-b border-border px-6 pb-4 pt-16 md:px-12 md:pt-20">
             <div>
               <h1 className="text-display text-3xl font-bold tracking-tight md:text-4xl">PLAY</h1>
-              <p className="mt-1 text-sm text-foreground/70">Five ASCII experiments, hung in a hall you can walk along.</p>
+              <p className="mt-1 text-sm text-foreground/70">Five ASCII experiments, hung in a room you can walk around.</p>
             </div>
             {toggle}
           </div>
