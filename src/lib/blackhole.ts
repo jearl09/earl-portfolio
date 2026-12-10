@@ -7,6 +7,8 @@
    (event horizon) radius is 1, so a disk radius of 5.6 means 5.6 shadow radii.
    ========================================================================== */
 
+import { drawGrid, makeGrid, measureAdvance, monoFamily, rgb, sizeGrid, type GlyphGrid } from "./grid";
+
 export type PaletteName = "fire" | "ice";
 
 export const BLACK_HOLE_CONFIG = {
@@ -227,7 +229,7 @@ export function fieldAt(x: number, y: number, t: number, o: FieldOptions): numbe
   return I;
 }
 
-/* ---------- renderer ---------- */
+/* ---------- core: renders into any grid ---------- */
 
 export interface BlackHoleOptions extends Partial<BlackHoleConfig> {
   /** Vertical position of the hole centre as a fraction of the canvas height. */
@@ -239,97 +241,35 @@ interface Star {
   base: number;
   speed: number;
   phase: number;
-  ch: string;
+  ch: number;
+}
+
+export interface BlackHoleCore {
+  /** Set the grid size and the CSS px size of one cell. `mobile` picks the phone framing. */
+  resize(cols: number, rows: number, cellW: number, cellH: number, mobile?: boolean): void;
+  /** Fill `g` for time t (seconds); px/py are the eased parallax in [-1, 1]. */
+  render(g: GlyphGrid, t: number, px?: number, py?: number): void;
+  readonly cols: number;
+  readonly rows: number;
 }
 
 /**
- * Mount the renderer on a canvas that fills its parent. Returns a dispose().
- * The canvas stays transparent so the page background shows through.
+ * The black hole without a canvas: all the maths, writing characters and
+ * colours into a GlyphGrid of any size. createBlackHole() wraps this for a
+ * page canvas; the museum composites it into its own grid.
  */
-export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOptions = {}) {
+export function createBlackHoleCore(options: BlackHoleOptions = {}): BlackHoleCore {
   const cfg = { ...BLACK_HOLE_CONFIG, ...options };
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) return () => {};
-
-  const parent = canvas.parentElement ?? canvas;
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const noHover = window.matchMedia("(hover: none)");
-  const hasFilter = "filter" in ctx;
-
-  const glowA = document.createElement("canvas");
-  const glowB = document.createElement("canvas");
-  const gA = glowA.getContext("2d")!;
-  const gB = glowB.getContext("2d")!;
-
-  let width = 0;
-  let height = 0;
-  let dpr = 1;
-  let cols = 0;
-  let rows = 0;
-  let cellW = 8;
-  let cellH = 8;
-  let isMobile = false;
-  let font = "";
+  let cols = 0, rows = 0, cellW = 8, cellH = 8, isMobile = false;
   let stars: Star[] = [];
   let starAt = new Int32Array(0);
-  let bucketOf = new Int8Array(0);
-  let charOf = new Uint8Array(0);
-  const bucketColors: string[] = [];
-  const runs: { x: number; y: number; s: string }[][] = [];
-  for (let b = 0; b < BUCKETS + STAR_BUCKETS; b++) runs.push([]);
-
-  let raf = 0;
-  let last = 0;
-  let time = 0;
-  let intersecting = true;
-  let disposed = false;
-  let dirty = true;
-
-  // Parallax: target and eased current values in [-1, 1].
-  const target = { x: 0, y: 0 };
-  const eased = { x: 0, y: 0 };
-
-  const fontFamily = () =>
-    cfg.fontFamily ??
-    (getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || '"Space Mono", monospace');
-
+  const bucketRgb: number[] = [];
   for (let b = 0; b < BUCKETS; b++) {
     const [r, g, bl] = paletteColor(cfg.palette, (b + 0.5) / BUCKETS);
-    bucketColors.push(`rgb(${r | 0},${g | 0},${bl | 0})`);
+    bucketRgb.push(rgb(r, g, bl));
   }
-  bucketColors.push(...STAR_GREYS);
-
-  function measure() {
-    isMobile = window.innerWidth < 768;
-    const size = isMobile ? cfg.charSizeMobile : cfg.charSize;
-    font = `${size}px ${fontFamily()}`;
-    ctx!.font = font;
-    const m = ctx!.measureText("M");
-    cellW = m.width || size * 0.6;
-    cellH = size;
-  }
-
-  function resize() {
-    const rect = parent.getBoundingClientRect();
-    width = Math.max(1, Math.round(rect.width));
-    height = Math.max(1, Math.round(rect.height));
-    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
-    measure();
-    cols = Math.ceil(width / cellW);
-    rows = Math.ceil(height / cellH);
-    bucketOf = new Int8Array(cols * rows);
-    charOf = new Uint8Array(cols * rows);
-    glowA.width = Math.max(1, Math.round(canvas.width * 0.25));
-    glowA.height = Math.max(1, Math.round(canvas.height * 0.25));
-    glowB.width = Math.max(1, Math.round(canvas.width * 0.1));
-    glowB.height = Math.max(1, Math.round(canvas.height * 0.1));
-    seedStars();
-    dirty = true;
-  }
+  for (const hex of STAR_GREYS) bucketRgb.push(parseInt(hex.slice(1), 16));
+  const rampCodes = Array.from(cfg.ramp, (c) => c.charCodeAt(0));
 
   function seedStars() {
     stars = [];
@@ -343,20 +283,26 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
           base: 0.3 + 0.7 * b,
           speed: 0.8 + 3 * hash2(i, 29),
           phase: TWO_PI * hash2(i, 43),
-          ch: STAR_CHARS[Math.min(STAR_CHARS.length - 1, Math.floor(b * b * STAR_CHARS.length))],
+          ch: STAR_CHARS.charCodeAt(Math.min(STAR_CHARS.length - 1, Math.floor(b * b * STAR_CHARS.length))),
         });
       }
     }
   }
 
-  function render(t: number) {
-    const c = ctx!;
-    const ramp = cfg.ramp;
-    const rampMax = ramp.length - 1;
+  function resize(c: number, r: number, cw: number, chh: number, mobile = false) {
+    cols = c;
+    rows = r;
+    cellW = cw;
+    cellH = chh;
+    isMobile = mobile;
+    seedStars();
+  }
 
-    // Camera: hole centre, scale, roll and tilt, nudged by parallax.
-    const px = eased.x * cfg.parallax;
-    const py = eased.y * cfg.parallax;
+  function render(g: GlyphGrid, t: number, px = 0, py = 0) {
+    const width = cols * cellW, height = rows * cellH;
+    const rampMax = rampCodes.length - 1;
+    px *= cfg.parallax;
+    py *= cfg.parallax;
     const R = Math.min(height * cfg.holeSize, width * (isMobile ? 0.2 : 0.12));
     const cx = width * 0.5 + px * width * 0.025;
     const cy = height * (cfg.centerY ?? (isMobile ? 0.42 : 0.5)) + py * height * 0.02;
@@ -374,79 +320,113 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
     const limitX = cfg.diskOuter + 0.3;
     const limitY = Math.max(cfg.diskOuter * field.tilt + 0.4, 2.4);
     const flickStep = Math.floor(t * 7);
-
-    for (let b = 0; b < runs.length; b++) runs[b].length = 0;
+    const { ch, fg } = g;
 
     for (let row = 0; row < rows; row++) {
       const sy = ((row + 0.5) * cellH - cy) / R;
       for (let col = 0; col < cols; col++) {
         const i = row * cols + col;
         const sx = ((col + 0.5) * cellW - cx) / R;
-        // Undo the roll so the field is sampled in disk-aligned space.
         const x = sx * cosR + sy * sinR;
         const y = -sx * sinR + sy * cosR;
         let I = 0;
         if (Math.abs(x) <= limitX && Math.abs(y) <= limitY) I = fieldAt(x, y, t, field);
-
         if (I > 0.02) {
           const j = hash2(i, flickStep);
           I *= 1 + (j - 0.5) * 0.14 * cfg.flicker;
           const level = clamp(I / MAX_INTENSITY, 0, 1);
           const ci = clamp(Math.round(level * rampMax + (j - 0.5) * 2.4 * cfg.flicker), 1, rampMax);
-          bucketOf[i] = Math.min(BUCKETS - 1, Math.floor(level * BUCKETS));
-          charOf[i] = ci;
+          ch[i] = rampCodes[ci];
+          fg[i] = bucketRgb[Math.min(BUCKETS - 1, Math.floor(level * BUCKETS))];
         } else {
           const s = starAt[i];
           if (s >= 0) {
             const st = stars[s];
             const tw = st.base * (0.3 + 0.7 * Math.pow(0.5 + 0.5 * Math.sin(t * st.speed + st.phase), 1.6));
-            bucketOf[i] = BUCKETS + Math.min(STAR_BUCKETS - 1, Math.floor(tw * STAR_BUCKETS));
-            charOf[i] = 255; // star glyph marker
-          } else {
-            bucketOf[i] = -1;
-          }
+            ch[i] = st.ch;
+            fg[i] = bucketRgb[BUCKETS + Math.min(STAR_BUCKETS - 1, Math.floor(tw * STAR_BUCKETS))];
+          } else ch[i] = 0;
         }
       }
     }
+  }
 
-    // One string per row per colour bucket: glyphs of other buckets become
-    // spaces (which paint nothing), so fillStyle is set once per bucket and
-    // the call count stays near rows × buckets instead of one per glyph run.
-    const first = new Int16Array(runs.length);
-    const lastCol = new Int16Array(runs.length);
-    for (let row = 0; row < rows; row++) {
-      first.fill(-1);
-      const base = row * cols;
-      for (let col = 0; col < cols; col++) {
-        const b = bucketOf[base + col];
-        if (b < 0) continue;
-        if (first[b] < 0) first[b] = col;
-        lastCol[b] = col;
-      }
-      const y = (row + 0.5) * cellH;
-      for (let b = 0; b < runs.length; b++) {
-        if (first[b] < 0) continue;
-        let str = "";
-        for (let col = first[b]; col <= lastCol[b]; col++) {
-          const i = base + col;
-          if (bucketOf[i] !== b) str += " ";
-          else str += charOf[i] === 255 ? stars[starAt[i]].ch : ramp[charOf[i]];
-        }
-        runs[b].push({ x: first[b] * cellW, y, s: str });
-      }
-    }
+  return {
+    resize,
+    render,
+    get cols() {
+      return cols;
+    },
+    get rows() {
+      return rows;
+    },
+  };
+}
 
+/* ---------- canvas wrapper ---------- */
+
+/**
+ * Mount the renderer on a canvas that fills its parent. Returns a dispose().
+ * The canvas stays transparent so the page background shows through.
+ */
+export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOptions = {}) {
+  const cfg = { ...BLACK_HOLE_CONFIG, ...options };
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return () => {};
+
+  const core = createBlackHoleCore(options);
+  const parent = canvas.parentElement ?? canvas;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const noHover = window.matchMedia("(hover: none)");
+  const hasFilter = "filter" in ctx;
+
+  const glowA = document.createElement("canvas");
+  const glowB = document.createElement("canvas");
+  const gA = glowA.getContext("2d")!;
+  const gB = glowB.getContext("2d")!;
+
+  let width = 0, height = 0, dpr = 1, cols = 0, rows = 0, cellW = 8, cellH = 8, isMobile = false, font = "";
+  let grid = makeGrid(0, 0);
+  let raf = 0, last = 0, time = 0, intersecting = true, disposed = false, dirty = true;
+  const target = { x: 0, y: 0 };
+  const eased = { x: 0, y: 0 };
+  const family = () => monoFamily(cfg.fontFamily);
+
+  function measure() {
+    isMobile = window.innerWidth < 768;
+    const size = isMobile ? cfg.charSizeMobile : cfg.charSize;
+    font = `${size}px ${family()}`;
+    cellW = measureAdvance(ctx!, family()) * size;
+    cellH = size;
+  }
+
+  function resize() {
+    const rect = parent.getBoundingClientRect();
+    width = Math.max(1, Math.round(rect.width));
+    height = Math.max(1, Math.round(rect.height));
+    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    measure();
+    cols = Math.ceil(width / cellW);
+    rows = Math.ceil(height / cellH);
+    grid = sizeGrid(grid, cols, rows);
+    core.resize(cols, rows, cellW, cellH, isMobile);
+    glowA.width = Math.max(1, Math.round(canvas.width * 0.25));
+    glowA.height = Math.max(1, Math.round(canvas.height * 0.25));
+    glowB.width = Math.max(1, Math.round(canvas.width * 0.1));
+    glowB.height = Math.max(1, Math.round(canvas.height * 0.1));
+    dirty = true;
+  }
+
+  function render(t: number) {
+    core.render(grid, t, eased.x, eased.y);
+    const c = ctx!;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, width, height);
-    c.font = font;
-    c.textBaseline = "middle";
-    c.textAlign = "left";
-    for (let b = 0; b < runs.length; b++) {
-      const list = runs[b];
-      if (!list.length) continue;
-      c.fillStyle = bucketColors[b];
-      for (let k = 0; k < list.length; k++) c.fillText(list[k].s, list[k].x, list[k].y);
-    }
+    drawGrid(c, grid, { cellW, cellH, font, gap: 4, quant: 0 });
     if (cfg.glow > 0) drawGlow();
   }
 
@@ -485,7 +465,6 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
     last = now;
     time += dt;
     if (noHover.matches) {
-      // Touch: slow automatic drift instead of mouse parallax.
       target.x = Math.sin(time * 0.17) * 0.6;
       target.y = Math.cos(time * 0.11) * 0.5;
     }
@@ -498,7 +477,6 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
   function schedule() {
     if (disposed) return;
     if (reducedMotion.matches) {
-      // One still frame; re-rendered only on resize or font load.
       if (dirty) {
         eased.x = eased.y = 0;
         render(1.5);
@@ -539,7 +517,6 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
     schedule();
   });
   ro.observe(parent);
-
   const io = new IntersectionObserver(
     (entries) => {
       intersecting = entries.some((e) => e.isIntersecting);
@@ -549,15 +526,12 @@ export function createBlackHole(canvas: HTMLCanvasElement, options: BlackHoleOpt
     { threshold: 0 }
   );
   io.observe(canvas);
-
   window.addEventListener("pointermove", onMove, { passive: true });
   window.addEventListener("pointerleave", onLeave);
   document.addEventListener("visibilitychange", onVisibility);
   reducedMotion.addEventListener("change", onMotionChange);
-
-  // Space Mono may arrive after first paint; re-measure cells once it does.
   if ("fonts" in document) {
-    document.fonts.load(`${cfg.charSize}px ${fontFamily()}`).then(() => {
+    document.fonts.load(`${cfg.charSize}px ${family()}`).then(() => {
       if (disposed) return;
       resize();
       schedule();

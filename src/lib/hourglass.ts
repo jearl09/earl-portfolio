@@ -6,6 +6,8 @@
    The React wrapper is components/Hourglass.tsx.
    ========================================================================== */
 
+import { cssRgb, drawGrid, makeGrid, measureAdvance, monoFamily, overRgb, sizeGrid, type GlyphGrid } from "./grid";
+
 export type Timescale = "hour" | "day" | "countdown";
 
 export const HOURGLASS_CONFIG = {
@@ -228,99 +230,73 @@ function sdScene(px: number, py: number, pz: number) {
   return o;
 }
 
-/* ---------- renderer ---------- */
+/* ---------- core: renders into any grid ---------- */
 
 export interface HourglassOptions extends Partial<HourglassConfig> {
   onStats?: (s: HourglassStats) => void;
 }
 
-export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOptions = {}) {
+export interface HourglassCore {
+  /** Grid size and the CSS px size of one cell (the font's aspect shapes the rays). */
+  resize(cols: number, rows: number, cellW: number, cellH: number): void;
+  /** Packed text colour, accent, and the background the text sits on (for the opacity buckets). */
+  setColors(text: number, accent: number, bg?: number): void;
+  /** Fill `g` for wall-clock nowMs, animation time tSec and spin angle. Returns the label stats. */
+  render(g: GlyphGrid, nowMs: number, tSec: number, spin: number, reduced: boolean): HourglassStats;
+}
+
+const STREAM = "|:.'";
+const PART = "*+.";
+
+/**
+ * The hourglass without a canvas: raymarching, sand and particles written
+ * into a GlyphGrid. createHourglass() wraps it for the Play page; the museum
+ * composites it inside its display case.
+ */
+export function createHourglassCore(options: Partial<HourglassConfig> = {}): HourglassCore {
   const cfg = { ...HOURGLASS_CONFIG, ...options };
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) return () => {};
-
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  let cols = cfg.cols;
-  let rows = cfg.rows;
-  let fontSize = cfg.fontSize;
-  let cellW = 6;
-  let cellH = 10;
-  let dpr = 1;
-  let font = "";
-  let textColor = "rgb(250,250,250)";
-  let accent = "hsl(24 100% 50%)";
+  let cols = cfg.cols, rows = cfg.rows, cellW = 6, cellH = 10;
   const ramp = cfg.ramp;
+  const rampCodes = Array.from(ramp, (c) => c.charCodeAt(0));
   const rampMax = ramp.length - 1;
-
-  // per-cell buffers
+  const NB = cfg.opacityBuckets.length;
+  const B_STREAM = NB;
+  const B_PART = NB + 1;
+  const bucketRgb: number[] = [];
   let charOf = new Uint8Array(0);
   let bucketOf = new Int8Array(0);
   let depthOf = new Float32Array(0);
   let occlOf = new Float32Array(0);
-  const NB = cfg.opacityBuckets.length;
-  const B_STREAM = NB; // accent bucket
-  const B_PART = NB + 1; // particles: 3 buckets after
-  const bucketStyles: string[] = [];
-
-  let raf = 0;
-  let timer = 0;
-  let start = performance.now();
-  let spin = 0;
-  let lastNow = 0;
-  let intersecting = true;
-  let disposed = false;
-  let flipStart = -1;
-  let flipFrozen = 0;
-  let lastF = 1;
-  let periodKey = -1;
-  let glints = 0;
+  let flipStart = -1, flipFrozen = 0, lastF = 1, periodKey = -1, glints = 0;
   const mountTime = Date.now();
 
-  const fontFamily = () =>
-    cfg.fontFamily ??
-    (getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || '"Space Mono", monospace');
+  setColors(0xfafafa, 0xff6600, 0x0c0c0c);
 
-  function readTheme() {
-    const cs = getComputedStyle(canvas);
-    textColor = cs.color || textColor;
-    if (cfg.accent) accent = cfg.accent;
-    else {
-      const v = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
-      if (v) accent = `hsl(${v})`;
-    }
-    bucketStyles.length = 0;
-    const m = textColor.match(/[\d.]+/g) || ["250", "250", "250"];
-    const [r, g, b] = m;
-    for (const a of cfg.opacityBuckets) bucketStyles.push(`rgba(${r},${g},${b},${a})`);
-    bucketStyles.push(accent);
-    for (const a of [0.9, 0.55, 0.3]) bucketStyles.push(`rgba(${r},${g},${b},${a})`);
+  function setColors(text: number, accent: number, bg = 0x0c0c0c) {
+    bucketRgb.length = 0;
+    for (const a of cfg.opacityBuckets) bucketRgb.push(overRgb(text, bg, a));
+    bucketRgb.push(accent);
+    for (const a of [0.9, 0.55, 0.3]) bucketRgb.push(overRgb(text, bg, a));
   }
 
-  function layout() {
-    const mobile = window.innerWidth < 768;
-    cols = mobile ? cfg.colsMobile : cfg.cols;
-    rows = mobile ? cfg.rowsMobile : cfg.rows;
-    fontSize = mobile ? cfg.fontSizeMobile : cfg.fontSize;
-    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
-    font = `${fontSize}px ${fontFamily()}`;
-    ctx!.font = font;
-    cellW = ctx!.measureText("M").width || fontSize * 0.6;
-    cellH = fontSize;
-    const w = Math.round(cols * cellW);
-    const h = Math.round(rows * cellH);
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    canvas.style.width = `${w}px`;
-    canvas.style.height = `${h}px`;
+  function resize(c: number, r: number, cw: number, chh: number) {
+    cols = c;
+    rows = r;
+    cellW = cw;
+    cellH = chh;
     const n = cols * rows;
     charOf = new Uint8Array(n);
     bucketOf = new Int8Array(n);
     depthOf = new Float32Array(n);
     occlOf = new Float32Array(n);
-    readTheme();
   }
 
   /* ---- time → sand ---- */
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const fmtMS = (s: number) => `${pad(Math.floor(s / 60))}:${pad(Math.floor(s % 60))}`;
+  const fmtHM = (s: number) => `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}`;
+  const fmtDHM = (s: number) => `${Math.floor(s / 86400)}:${pad(Math.floor((s % 86400) / 3600))}:${pad(Math.floor((s % 3600) / 60))}`;
 
   function periodState(nowMs: number) {
     const d = new Date(nowMs);
@@ -340,11 +316,6 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
     return { f: 1 - into / 3600, key: Math.floor(nowMs / 3600000), left: fmtMS(leftS), label: "LEFT THIS HOUR" };
   }
 
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const fmtMS = (s: number) => `${pad(Math.floor(s / 60))}:${pad(Math.floor(s % 60))}`;
-  const fmtHM = (s: number) => `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}`;
-  const fmtDHM = (s: number) => `${Math.floor(s / 86400)}:${pad(Math.floor((s % 86400) / 3600))}:${pad(Math.floor((s % 3600) / 60))}`;
-
   function setSand(f: number) {
     const vTop = f * BULB_VOLUME;
     const vBot = (1 - f) * BULB_VOLUME;
@@ -352,7 +323,7 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
     sand.hasBot = vBot > BULB_VOLUME * 0.002;
     const lt = levelForVolume(vTop);
     sand.topDip = Math.min(0.07, lt * 0.5);
-    sand.topLevel = Math.min(H, lt + sand.topDip / 6); // the dip removes ~⅙ of a cylinder of its depth
+    sand.topLevel = Math.min(H, lt + sand.topDip / 6);
     const lb = levelForVolume(vBot);
     sand.botMound = Math.min(0.12, (H - lb) * 0.5 + 0.02);
     sand.botLevel = -H + lb;
@@ -361,27 +332,21 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
 
   /* ---- marching ---- */
 
-  // object-space ray basis for the frame
-  let dx = 0, dy = 0, dz = 0; // ray direction
-  let rx = 0, ry = 0, rz = 0; // screen right in object space
-  let ux = 0, uy = 0, uz = 0; // screen up in object space
-  let ox0 = 0, oy0 = 0, oz0 = 0; // origin for sx = sy = 0
-  let lx = 0, ly = 0, lz = 0; // light in object space
-  let wx = 0, wy = 0; // world units per cell
-  // world→object rotation as a 3×3 (rows)
+  let dx = 0, dy = 0, dz = 0;
+  let rx = 0, ry = 0, rz = 0;
+  let ux = 0, uy = 0, uz = 0;
+  let ox0 = 0, oy0 = 0, oz0 = 0;
+  let lx = 0, ly = 0, lz = 0;
+  let wx = 0, wy = 0;
   const M = new Float64Array(9);
 
   function setBasis(spinA: number, flipA: number) {
     const tilt = (cfg.cameraTilt * Math.PI) / 180;
-    // world camera: forward points into the scene
     const fw = [0, -Math.sin(tilt), -Math.cos(tilt)];
     const up = [0, Math.cos(tilt), -Math.sin(tilt)];
     const rt = [1, 0, 0];
-    // object = Ry(-spin) · Rx(-flip) · world
     const cf = Math.cos(flipA), sf = Math.sin(flipA);
     const cs = Math.cos(spinA), ss = Math.sin(spinA);
-    // Rx(-flip): y' = cf*y + sf*z ; z' = -sf*y + cf*z
-    // Ry(-spin): x'' = cs*x - ss*z' ; z'' = ss*x + cs*z'
     M[0] = cs; M[1] = -ss * -sf; M[2] = -ss * cf;
     M[3] = 0; M[4] = cf; M[5] = sf;
     M[6] = ss; M[7] = cs * -sf; M[8] = cs * cf;
@@ -389,17 +354,14 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
     [dx, dy, dz] = ap(fw);
     [rx, ry, rz] = ap(rt);
     [ux, uy, uz] = ap(up);
-    const o = ap([-fw[0] * 4, -fw[1] * 4, -fw[2] * 4]);
-    [ox0, oy0, oz0] = o;
+    [ox0, oy0, oz0] = ap([-fw[0] * 4, -fw[1] * 4, -fw[2] * 4]);
     const L = cfg.light;
     const ln = Math.hypot(L[0], L[1], L[2]) || 1;
     [lx, ly, lz] = ap([L[0] / ln, L[1] / ln, L[2] / ln]);
-    // world extents: rows span 2.7 units tall; cells keep the font's aspect
     wy = 2.7 / rows;
     wx = wy * (cellW / cellH);
   }
 
-  /** World point → object space, then screen cell and ray depth. */
   function project(wxp: number, wyp: number, wzp: number, out: Float64Array) {
     const px = M[0] * wxp + M[1] * wyp + M[2] * wzp;
     const py = M[3] * wxp + M[4] * wyp + M[5] * wzp;
@@ -416,7 +378,6 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
     out[2] = t;
   }
 
-  // slab test against the bounding box; returns [tEnter, tExit] or null
   let boxT0 = 0, boxT1 = 0;
   function slab(o: number, d: number, e: number) {
     if (Math.abs(d) < 1e-6) return Math.abs(o) <= e;
@@ -467,17 +428,14 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
 
   const prj = new Float64Array(3);
 
-  function render(nowMs: number, tSec: number) {
+  function render(g: GlyphGrid, nowMs: number, tSec: number, spin: number, reduced: boolean): HourglassStats {
     const st = periodState(nowMs);
-    const reduced = reducedMotion.matches;
-
-    // flip at the top of each period
     if (periodKey < 0) periodKey = st.key;
     else if (st.key !== periodKey) {
       periodKey = st.key;
       if (!reduced && cfg.timescale !== "countdown") {
         flipStart = tSec;
-        flipFrozen = lastF; // the emptied top / full bottom, held while the piece turns over
+        flipFrozen = lastF;
       }
     }
     let flipA = 0;
@@ -493,7 +451,8 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
     }
     lastF = st.f;
     setSand(f);
-    setBasis(reduced ? 0.6 : spin, flipA);
+    const spinA = reduced ? 0.6 : spin;
+    setBasis(spinA, flipA);
 
     bucketOf.fill(-1);
     depthOf.fill(1e9);
@@ -520,13 +479,11 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
           normalOf(sdGlass, px, py, pz);
           const ndv = Math.abs(nrm[0] * dx + nrm[1] * dy + nrm[2] * dz);
           const rim = rimK * Math.pow(1 - ndv, 2.5);
-          // reflect light about the normal, compare with the view direction
           const ndl = nrm[0] * lx + nrm[1] * ly + nrm[2] * lz;
           const refx = 2 * ndl * nrm[0] - lx, refy = 2 * ndl * nrm[1] - ly, refz = 2 * ndl * nrm[2] - lz;
           const spec = Math.pow(Math.max(0, -(refx * dx + refy * dy + refz * dz)), 48);
           if (spec > 0.45) glints++;
           occlOf[idx] = t;
-          // continue through the shell to whatever is behind
           const t2 = march(sdOpaque, ox, oy, oz, t + 0.03, tExit, 0.003);
           if (t2 >= 0) {
             const m2 = hitMat;
@@ -547,7 +504,6 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
       }
     }
 
-    // falling stream: accent-coloured, cycles downward through the neck
     if (sand.hasTop && sand.hasBot && flipStart < 0) {
       const y0 = 0.02, y1 = sand.streamBottom;
       const steps = Math.max(2, Math.round(((y0 - y1) / wy) * 1.2));
@@ -564,7 +520,6 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
       }
     }
 
-    // orbiting particles on a tilted orbit, hidden behind the model
     if (!reduced && cfg.particleCount > 0) {
       const tiltO = 0.62;
       const prec = tSec * 0.12;
@@ -574,7 +529,6 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
         const a = -tSec * 1.15 - k * 0.028;
         const r = 1.08 + 0.05 * Math.sin(k * 0.7);
         const x = Math.cos(a) * r, z = Math.sin(a) * r;
-        // orbit in the xz plane, tilted about x, then precessing about y (world space)
         const y1 = -z * stt, z1 = z * ct;
         const x2 = x * cp + z1 * sp, z2 = -x * sp + z1 * cp;
         project(x2, y1, z2, prj);
@@ -589,58 +543,78 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
       }
     }
 
-    draw();
-    cfg.onStats?.({ rotationDeg: ((((reduced ? 0.6 : spin) * 180) / Math.PI) % 360 + 360) % 360, left: st.left, leftLabel: st.label, glints });
+    // write the grid
+    const n = cols * rows;
+    const gch = g.ch, gfg = g.fg;
+    for (let idx = 0; idx < n; idx++) {
+      const b = bucketOf[idx];
+      if (b < 0) {
+        gch[idx] = 0;
+        continue;
+      }
+      const ch = charOf[idx];
+      gch[idx] = ch >= 210 ? PART.charCodeAt(ch - 210) : ch >= 200 ? STREAM.charCodeAt(ch - 200) : rampCodes[ch];
+      gfg[idx] = bucketRgb[b];
+    }
+
+    return { rotationDeg: ((((spinA * 180) / Math.PI) % 360) + 360) % 360, left: st.left, leftLabel: st.label, glints };
   }
 
-  const STREAM = "|:.'";
-  const PART = "*+.";
+  return { resize, setColors, render };
+}
 
-  function draw() {
+/* ---------- canvas wrapper ---------- */
+
+export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOptions = {}) {
+  const cfg = { ...HOURGLASS_CONFIG, ...options };
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return () => {};
+
+  const core = createHourglassCore(options);
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let cols = cfg.cols, rows = cfg.rows, fontSize = cfg.fontSize, cellW = 6, cellH = 10, dpr = 1, font = "";
+  let grid = makeGrid(0, 0);
+  let raf = 0, timer = 0, start = performance.now(), spin = 0, lastNow = 0, intersecting = true, disposed = false;
+  const family = () => monoFamily(cfg.fontFamily);
+
+  function readTheme() {
+    const text = cssRgb(ctx!, getComputedStyle(canvas).color || "rgb(250,250,250)", 0xfafafa);
+    let accentCss = cfg.accent ?? "";
+    if (!accentCss) {
+      const v = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+      accentCss = v ? `hsl(${v})` : "hsl(24 100% 50%)";
+    }
+    core.setColors(text, cssRgb(ctx!, accentCss, 0xff6600), 0x0c0c0c);
+  }
+
+  function layout() {
+    const mobile = window.innerWidth < 768;
+    cols = mobile ? cfg.colsMobile : cfg.cols;
+    rows = mobile ? cfg.rowsMobile : cfg.rows;
+    fontSize = mobile ? cfg.fontSizeMobile : cfg.fontSize;
+    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
+    font = `${fontSize}px ${family()}`;
+    cellW = measureAdvance(ctx!, family()) * fontSize;
+    cellH = fontSize;
+    const w = Math.round(cols * cellW);
+    const h = Math.round(rows * cellH);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+    grid = sizeGrid(grid, cols, rows);
+    core.resize(cols, rows, cellW, cellH);
+    readTheme();
+  }
+
+  function render(nowMs: number, tSec: number) {
+    const stats = core.render(grid, nowMs, tSec, spin, reducedMotion.matches);
     const c = ctx!;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, cols * cellW, rows * cellH);
-    c.font = font;
-    c.textBaseline = "middle";
-    c.textAlign = "left";
-    const nbAll = bucketStyles.length;
-    const first = new Int16Array(nbAll);
-    const last = new Int16Array(nbAll);
-    const rowsByBucket: { x: number; y: number; s: string }[][] = bucketStyles.map(() => []);
-    for (let j = 0; j < rows; j++) {
-      first.fill(-1);
-      const base = j * cols;
-      for (let i = 0; i < cols; i++) {
-        const b = bucketOf[base + i];
-        if (b < 0) continue;
-        if (first[b] < 0) first[b] = i;
-        last[b] = i;
-      }
-      const y = (j + 0.5) * cellH;
-      for (let b = 0; b < nbAll; b++) {
-        if (first[b] < 0) continue;
-        let s = "";
-        for (let i = first[b]; i <= last[b]; i++) {
-          const idx = base + i;
-          if (bucketOf[idx] !== b) {
-            s += " ";
-            continue;
-          }
-          const ch = charOf[idx];
-          s += ch >= 210 ? PART[ch - 210] : ch >= 200 ? STREAM[ch - 200] : ramp[ch];
-        }
-        rowsByBucket[b].push({ x: first[b] * cellW, y, s });
-      }
-    }
-    for (let b = 0; b < nbAll; b++) {
-      const list = rowsByBucket[b];
-      if (!list.length) continue;
-      c.fillStyle = bucketStyles[b];
-      for (const r of list) c.fillText(r.s, r.x, r.y);
-    }
+    drawGrid(c, grid, { cellW, cellH, font, gap: 4, quant: 0 });
+    cfg.onStats?.(stats);
   }
-
-  /* ---- loop ---- */
 
   function running() {
     return !disposed && intersecting && !document.hidden;
@@ -698,7 +672,7 @@ export function createHourglass(canvas: HTMLCanvasElement, options: HourglassOpt
   reducedMotion.addEventListener("change", onMotion);
   window.addEventListener("resize", onResize);
   if ("fonts" in document) {
-    document.fonts.load(`${cfg.fontSize}px ${fontFamily()}`).then(() => {
+    document.fonts.load(`${cfg.fontSize}px ${family()}`).then(() => {
       if (!disposed) onResize();
     });
   }

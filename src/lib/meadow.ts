@@ -7,6 +7,8 @@
    components/Meadow.tsx.
    ========================================================================== */
 
+import { drawGrid, makeGrid, measureAdvance, monoFamily, rgb, sizeGrid, type GlyphGrid } from "./grid";
+
 export const MEADOW_CONFIG = {
   // Font size in CSS px (cell height); cell width follows the font's advance.
   fontSize: 7,
@@ -117,53 +119,56 @@ interface Flower {
   order: number[]; // floret pop order
 }
 
-/* ---------- renderer ---------- */
+/* ---------- core: renders into any grid ---------- */
 
-export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowConfig> = {}) {
+export interface MeadowCore {
+  /** Grid size and CSS px per cell. `scale` overrides the plant scale (defaults to width / 1000, clamped). */
+  resize(cols: number, rows: number, cellW: number, cellH: number, scale?: number): void;
+  /** A point (in CSS px of this grid) plants lean away from, e.g. the museum visitor. Radius 0 clears it. */
+  setRepel(x: number, y: number, radius: number): void;
+  /** Fill `g` for time t (seconds since planting). `reduced` draws everything fully grown and still. */
+  render(g: GlyphGrid, t: number, reduced?: boolean): void;
+}
+
+/**
+ * The meadow without a canvas: seeded planting and per-frame rasterisation
+ * into a GlyphGrid. createMeadow() wraps it for the Play page; the museum
+ * grows it inside the planter.
+ */
+export function createMeadowCore(options: Partial<MeadowConfig> = {}): MeadowCore {
   const cfg = { ...MEADOW_CONFIG, ...options };
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) return () => {};
-  const parent = canvas.parentElement ?? canvas;
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-
-  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 5, cellH = 8, font = "";
-  let size = 1; // global scale (width / 1000)
+  let W = 1, Hh = 1, cols = 0, rows = 0, cellW = 5, cellH = 8;
+  let size = 1;
+  let reduced = false;
   let I = new Float32Array(0);
   let CR = new Uint8Array(0), CG = new Uint8Array(0), CB = new Uint8Array(0);
-  let CH = new Uint8Array(0); // stroke glyph code (0 = pick from the density ramp)
+  let CH = new Uint8Array(0);
   let blades: Blade[] = [];
   let flowers: Flower[] = [];
-  let raf = 0, lastNow = 0, start = 0, intersecting = true, disposed = false, resizeTimer = 0;
+  const repel = { x: 0, y: 0, r: 0 };
+  const rampCodes = Array.from(cfg.ramp, (ch) => ch.charCodeAt(0));
 
-  const fontFamily = () =>
-    cfg.fontFamily ??
-    (getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || '"Space Mono", monospace');
-
-  function layout() {
-    const rect = parent.getBoundingClientRect();
-    W = Math.max(1, Math.round(rect.width));
-    Hh = Math.max(1, Math.round(rect.height));
-    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
-    const mobile = window.innerWidth < 768;
-    const fs = mobile ? cfg.fontSizeMobile : cfg.fontSize;
-    font = `${fs}px ${fontFamily()}`;
-    ctx!.font = font;
-    cellW = ctx!.measureText("M").width || fs * 0.6;
-    cellH = fs;
-    cols = Math.ceil(W / cellW);
-    rows = Math.ceil(Hh / cellH);
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(Hh * dpr);
-    canvas.style.width = `${W}px`;
-    canvas.style.height = `${Hh}px`;
+  function resize(c: number, r: number, cw: number, chh: number, scale?: number) {
+    cols = c;
+    rows = r;
+    cellW = cw;
+    cellH = chh;
+    W = Math.max(1, cols * cellW);
+    Hh = Math.max(1, rows * cellH);
     const n = cols * rows;
     I = new Float32Array(n);
     CR = new Uint8Array(n);
     CG = new Uint8Array(n);
     CB = new Uint8Array(n);
     CH = new Uint8Array(n);
-    size = clamp(W / 1000, 0.55, 1.25);
+    size = scale ?? clamp(W / 1000, 0.55, 1.25);
     plant();
+  }
+
+  function setRepel(x: number, y: number, radius: number) {
+    repel.x = x;
+    repel.y = y;
+    repel.r = radius;
   }
 
   /* ---- layout of the field (seeded, stable) ---- */
@@ -329,7 +334,14 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
     const gt = (t % cfg.gustEvery) / cfg.gustEvery; // 0..1 within the gust period
     const cx = (gt * 1.8 - 0.4) * W; // gust front rolls left → right
     const env = gt < 0.75 ? Math.exp(-Math.pow((x - cx) / (0.22 * W), 2)) : 0;
-    return base + env * cfg.gustAmount * (0.6 + 0.4 * Math.sin(t * 5 + x * 0.02));
+    let w = base + env * cfg.gustAmount * (0.6 + 0.4 * Math.sin(t * 5 + x * 0.02));
+    if (repel.r > 0) {
+      // plants lean away from the repel point (the museum visitor)
+      const dx = x - repel.x;
+      const k = Math.exp(-(dx * dx) / (repel.r * repel.r * 0.5));
+      w += Math.sign(dx || 1) * k * 0.35;
+    }
+    return w;
   }
 
   /* ---- plants ---- */
@@ -340,7 +352,7 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
   const LEAF: RGB = [84, 160, 80];
 
   function drawBlade(b: Blade, t: number, yH: number) {
-    const prog = reducedMotion.matches ? 1 : easeOut((t - b.t0) / (cfg.grassGrow * 0.6));
+    const prog = reduced ? 1 : easeOut((t - b.t0) / (cfg.grassGrow * 0.6));
     if (prog <= 0) return;
     setDepth(b.d);
     const base = yH + b.d * (Hh - yH);
@@ -387,7 +399,7 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
   const PALE: RGB = [222, 222, 255];
 
   function drawFlower(f: Flower, t: number, yH: number) {
-    const p = reducedMotion.matches ? 1 : (t - f.t0) / cfg.flowerGrow;
+    const p = reduced ? 1 : (t - f.t0) / cfg.flowerGrow;
     if (p <= 0) return;
     setDepth(f.d);
     const pStem = easeOut(p / 0.45);
@@ -570,10 +582,10 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
 
   /* ---- frame ---- */
 
-  function render(t: number) {
+  function render(g: GlyphGrid, t: number, isReduced = false) {
+    reduced = isReduced;
     I.fill(0);
     const yH = Hh * cfg.horizon;
-    // sky stars
     const skyRows = Math.floor(yH / cellH);
     depthK = 1;
     depthFade = 0;
@@ -591,75 +603,65 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
     }
     for (const b of blades) if (!b.front) drawBlade(b, t, yH);
     for (const f of flowers) drawFlower(f, t, yH);
-    for (const b of blades) if (b.front) drawBlade(b, t, yH); // a few tall front blades overlap the blooms
-    draw();
+    for (const b of blades) if (b.front) drawBlade(b, t, yH);
+    // write the grid
+    const rm = rampCodes.length - 1;
+    const n = cols * rows;
+    for (let idx = 0; idx < n; idx++) {
+      const v = I[idx];
+      if (v < 0.03) {
+        g.ch[idx] = 0;
+        continue;
+      }
+      const k = 0.6 + 0.4 * Math.min(1, v);
+      g.ch[idx] = CH[idx] ? CH[idx] : rampCodes[Math.max(1, Math.round(Math.min(1, v) * rm))];
+      g.fg[idx] = rgb(CR[idx] * k, CG[idx] * k, CB[idx] * k);
+    }
   }
 
-  function draw() {
+  return { resize, setRepel, render };
+}
+
+/* ---------- canvas wrapper ---------- */
+
+export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowConfig> = {}) {
+  const cfg = { ...MEADOW_CONFIG, ...options };
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return () => {};
+  const core = createMeadowCore(options);
+  const parent = canvas.parentElement ?? canvas;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 5, cellH = 8, font = "";
+  let grid = makeGrid(0, 0);
+  let raf = 0, lastNow = 0, start = 0, intersecting = true, disposed = false, resizeTimer = 0;
+  const family = () => monoFamily(cfg.fontFamily);
+
+  function layout() {
+    const rect = parent.getBoundingClientRect();
+    W = Math.max(1, Math.round(rect.width));
+    Hh = Math.max(1, Math.round(rect.height));
+    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
+    const fs = window.innerWidth < 768 ? cfg.fontSizeMobile : cfg.fontSize;
+    font = `${fs}px ${family()}`;
+    cellW = measureAdvance(ctx!, family()) * fs;
+    cellH = fs;
+    cols = Math.ceil(W / cellW);
+    rows = Math.ceil(Hh / cellH);
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(Hh * dpr);
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${Hh}px`;
+    grid = sizeGrid(grid, cols, rows);
+    core.resize(cols, rows, cellW, cellH, clamp(W / 1000, 0.55, 1.25));
+  }
+
+  function render(t: number) {
+    core.render(grid, t, reducedMotion.matches);
     const c = ctx!;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, W, Hh);
-    c.font = font;
-    c.textBaseline = "middle";
-    c.textAlign = "left";
-    const ramp = cfg.ramp;
-    const rm = ramp.length - 1;
-    const GAP = 4; // cells of gap a run may bridge with spaces before it is split
-    // one string per (colour, run); colour keys quantised to 4 bits per channel
-    const runs = new Map<number, string[]>();
-    const keyOf = new Int32Array(cols);
-    for (let j = 0; j < rows; j++) {
-      const base = j * cols;
-      const y = (j + 0.5) * cellH;
-      const lastAt = new Map<number, number>();
-      const open = new Map<number, { x: number; s: string }>();
-      for (let i = 0; i < cols; i++) {
-        const idx = base + i;
-        const v = I[idx];
-        if (v < 0.03) {
-          keyOf[i] = -1;
-          continue;
-        }
-        const k = 0.6 + 0.4 * Math.min(1, v);
-        keyOf[i] = ((((CR[idx] * k) | 0) >> 4) << 8) | ((((CG[idx] * k) | 0) >> 4) << 4) | (((CB[idx] * k) | 0) >> 4);
-      }
-      for (let i = 0; i < cols; i++) {
-        const key = keyOf[i];
-        if (key < 0) continue;
-        const idx = base + i;
-        const glyph = CH[idx] ? String.fromCharCode(CH[idx]) : ramp[Math.max(1, Math.round(Math.min(1, I[idx]) * rm))];
-        const prev = lastAt.get(key);
-        let run = open.get(key);
-        if (run && prev !== undefined && i - prev <= GAP) {
-          run.s += " ".repeat(i - prev - 1) + glyph;
-        } else {
-          if (run) {
-            let list = runs.get(key);
-            if (!list) runs.set(key, (list = []));
-            list.push(`${run.x}|${y}|${run.s}`);
-          }
-          run = { x: i, s: glyph };
-          open.set(key, run);
-        }
-        lastAt.set(key, i);
-      }
-      for (const [key, run] of open) {
-        let list = runs.get(key);
-        if (!list) runs.set(key, (list = []));
-        list.push(`${run.x}|${y}|${run.s}`);
-      }
-    }
-    for (const [key, list] of runs) {
-      const r = ((key >> 8) & 15) << 4, g = ((key >> 4) & 15) << 4, b = (key & 15) << 4;
-      c.fillStyle = `rgb(${r},${g},${b})`;
-      for (const item of list) {
-        const a = item.indexOf("|"), b2 = item.indexOf("|", a + 1);
-        c.fillText(item.slice(b2 + 1), Number(item.slice(0, a)) * cellW, Number(item.slice(a + 1, b2)));
-      }
-    }
+    drawGrid(c, grid, { cellW, cellH, font, gap: 4, quant: 4 });
   }
-
-  /* ---- loop ---- */
 
   function running() {
     return !disposed && intersecting && !document.hidden;
@@ -673,8 +675,7 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
       return;
     }
     lastNow = now;
-    const t = (now - start) / 1000;
-    render(t);
+    render((now - start) / 1000);
     raf = requestAnimationFrame(frame);
   }
 
@@ -716,7 +717,7 @@ export function createMeadow(canvas: HTMLCanvasElement, options: Partial<MeadowC
   document.addEventListener("visibilitychange", onVisibility);
   reducedMotion.addEventListener("change", schedule);
   if ("fonts" in document) {
-    document.fonts.load(`${cfg.fontSize}px ${fontFamily()}`).then(() => {
+    document.fonts.load(`${cfg.fontSize}px ${family()}`).then(() => {
       if (disposed) return;
       layout();
       schedule();

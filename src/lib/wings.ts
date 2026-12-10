@@ -11,6 +11,8 @@
    React wrapper: components/Wings.tsx.
    ========================================================================== */
 
+import { drawGrid, makeGrid, measureAdvance, monoFamily, rgb, sizeGrid, type GlyphGrid } from "./grid";
+
 export const WINGS_CONFIG = {
   // Source photo: white wing on black, extended horizontally, root on the left.
   src: "/wing.png",
@@ -62,6 +64,10 @@ export const WINGS_CONFIG = {
   ivory: [255, 240, 200] as [number, number, number],
   // Faint photographic grit (0 = none).
   grain: 0.5,
+  // Mounted: the rig is frozen in its spread pose (no flap, no breathing);
+  // only a low-amplitude tip noise and a slow light sweep remain. Used when
+  // the wings hang on a museum wall.
+  mounted: false,
   // Frame-rate cap and DPR cap.
   maxFps: 30,
   maxDpr: 2,
@@ -106,36 +112,40 @@ export function edgeGlyph(gx: number, gy: number) {
   return gx * gy < 0 ? "/" : "\\";
 }
 
-/* ---------- renderer ---------- */
 
-export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsConfig> = {}) {
+/* ---------- core: renders into any grid ---------- */
+
+export interface WingsCore {
+  /** Load and clean the photo. Resolves once frames can render. */
+  load(): Promise<void>;
+  readonly ready: boolean;
+  /** Grid size and CSS px per cell. */
+  resize(cols: number, rows: number, cellW: number, cellH: number): void;
+  /** Fill `g` for time t (seconds). `reduced` holds the rest pose and skips the shimmer. */
+  render(g: GlyphGrid, t: number, reduced?: boolean): void;
+}
+
+/**
+ * The wings without a page canvas: photo cleanup, rig warp (into a small
+ * offscreen canvas), cell averaging, bloom and grit written into a GlyphGrid.
+ * createWings() wraps it for the Play page; the museum mounts it on a wall.
+ */
+export function createWingsCore(options: Partial<WingsConfig> = {}): WingsCore {
   const cfg = { ...WINGS_CONFIG, ...options };
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) return () => {};
-  const parent = canvas.parentElement ?? canvas;
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-
-  // cleaned source
   const src = document.createElement("canvas");
   const sctx = src.getContext("2d")!;
   let sw = 0, sh = 0, ready = false;
-  // warped wing, right side only, at 2 px per cell
   const off = document.createElement("canvas");
   const octx = off.getContext("2d", { willReadFrequently: true })!;
 
-  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 5, cellH = 8, font = "";
-  let advance = 0.6;
-  let gap = 0, halfCols = 0, xRight = 0; // half body gap, cells per wing, x where the right wing region starts
-  let Ww = 0, Wh = 0, imgLeft = 0, imgTop = 0; // rest-pose image box of the right wing
+  let W = 1, Hh = 1, cols = 0, rows = 0, cellW = 5, cellH = 8;
+  let gap = 0, halfCols = 0, xRight = 0;
+  let Ww = 0, Wh = 0, imgLeft = 0, imgTop = 0;
   let I = new Float32Array(0), G = new Float32Array(0);
   let CH = new Uint8Array(0);
   let grainAt = new Uint8Array(0);
-  let lumR = new Float32Array(0); // right-wing cell luminance (halfCols × rows)
-  let raf = 0, lastNow = 0, start = 0, intersecting = true, disposed = false, resizeTimer = 0;
-
-  const fontFamily = () =>
-    cfg.fontFamily ??
-    (getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || '"Space Mono", monospace');
+  let lumR = new Float32Array(0);
+  const rampCodes = Array.from(cfg.ramp, (c) => c.charCodeAt(0));
 
   /* ---- preprocess the photo once ---- */
   function prepare(img: HTMLImageElement) {
@@ -197,46 +207,54 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
     }
     sctx.putImageData(id, 0, 0);
     ready = true;
+    if (cols) fit();
+  }
+
+  let loading: Promise<void> | null = null;
+  function load() {
+    if (!loading) {
+      loading = new Promise<void>((resolve, reject) => {
+        const img = new Image();
+        img.decoding = "async";
+        img.onload = () => {
+          prepare(img);
+          resolve();
+        };
+        img.onerror = () => reject(new Error(`image failed to load: ${cfg.src}`));
+        img.src = cfg.src;
+      });
+    }
+    return loading;
   }
 
   /* ---- layout ---- */
-  function layout() {
-    const rect = parent.getBoundingClientRect();
-    W = Math.max(1, Math.round(rect.width));
-    Hh = Math.max(1, Math.round(rect.height));
-    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
-    ctx!.font = `100px ${fontFamily()}`;
-    const m = ctx!.measureText("M").width;
-    if (m > 0) advance = m / 100;
-    const target = window.innerWidth < 768 ? cfg.cellWidthMobile : cfg.cellWidth;
-    const fs = target / advance;
-    font = `${fs.toFixed(2)}px ${fontFamily()}`;
-    cellW = target;
-    cellH = fs; // row height = glyph height: no gaps between rows
-    cols = Math.ceil(W / cellW);
-    rows = Math.ceil(Hh / cellH);
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(Hh * dpr);
-    canvas.style.width = `${W}px`;
-    canvas.style.height = `${Hh}px`;
+  function resize(c: number, r: number, cw: number, chh: number) {
+    cols = c;
+    rows = r;
+    cellW = cw;
+    cellH = chh;
+    W = Math.max(1, cols * cellW);
+    Hh = Math.max(1, rows * cellH);
     const n = cols * rows;
     I = new Float32Array(n);
     G = new Float32Array(n);
     CH = new Uint8Array(n);
     grainAt = new Uint8Array(n);
     if (cfg.grain > 0) for (let i = 0; i < n; i++) if (hash2(i, 77) < cfg.grain * 0.02) grainAt[i] = 1;
-
     gap = (W * cfg.bodyGap) / 2;
     xRight = W / 2 + gap;
-    halfCols = Math.ceil((W - xRight) / cellW);
+    halfCols = Math.max(1, Math.ceil((W - xRight) / cellW));
     lumR = new Float32Array(halfCols * rows);
     off.width = halfCols * 2;
     off.height = rows * 2;
+    fit();
+  }
 
-    // fit the wing: width across the half, height with room for the flap
+  /** Fit the wing: width across the half, height with room for the flap. */
+  function fit() {
     const aspect = sw > 0 ? sw / sh : 3;
-    const flapRoom = Math.sin(cfg.flapDeg * (1 + cfg.elbowRatio + cfg.handRatio) * D2R) * 1.3;
-    Ww = Math.min(W - xRight - W * 0.01, (Hh - 16) / (1 / aspect + flapRoom));
+    const flapRoom = cfg.mounted ? 0.04 : Math.sin(cfg.flapDeg * (1 + cfg.elbowRatio + cfg.handRatio) * D2R) * 1.3;
+    Ww = Math.min(W - xRight - W * 0.01, (Hh - Math.min(16, Hh * 0.05)) / (1 / aspect + flapRoom));
     Wh = Ww / aspect;
     imgLeft = xRight - 0.03 * Ww; // root pivot sits just inside the image
     imgTop = Hh / 2 - 0.56 * Wh;
@@ -253,16 +271,19 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
     return [cx + dx * c - dy * s, cy + dx * s + dy * c];
   }
 
-  function warp(t: number) {
-    const reduced = reducedMotion.matches;
-    const phi = reduced ? 0 : (t / cfg.flapPeriod) * Math.PI * 2;
+  function warp(t: number, reduced: boolean) {
+    const still = reduced || cfg.mounted;
+    const phi = still ? 0 : (t / cfg.flapPeriod) * Math.PI * 2;
     const A = cfg.flapDeg * D2R;
     const ease = (p: number) => Math.sin(p) * (1 - 0.12 * Math.cos(2 * p)); // slightly held at the extremes
-    const thS = reduced ? 0 : A * ease(phi);
-    const thE = reduced ? 0 : A * cfg.elbowRatio * ease(phi - cfg.elbowLag);
-    const thH = reduced ? 0 : A * cfg.handRatio * ease(phi - cfg.handLag);
-    const thF = reduced ? 0 : -cfg.flexDeg * D2R * Math.sin(phi - 1.0);
-    const up = reduced ? 0 : Math.max(0, -Math.sin(phi)); // upstroke amount
+    const thS = still ? 0 : A * ease(phi);
+    const thE = still ? 0 : A * cfg.elbowRatio * ease(phi - cfg.elbowLag);
+    const thH = still ? 0 : A * cfg.handRatio * ease(phi - cfg.handLag);
+    const thF = still ? 0 : -cfg.flexDeg * D2R * Math.sin(phi - 1.0);
+    const up = still ? 0 : Math.max(0, -Math.sin(phi)); // upstroke amount
+    // mounted keeps a whisper of tip noise; reduced motion none
+    const flutterAmt = reduced ? 0 : cfg.mounted ? cfg.flutter * 0.35 : cfg.flutter;
+    const flutterRate = cfg.mounted ? 2.5 : 6;
 
     const Sx = imgLeft + 0.04 * Ww, Sy = imgTop + 0.56 * Wh;
     const Ex = imgLeft + 0.3 * Ww, Ey = imgTop + 0.5 * Wh;
@@ -295,8 +316,8 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
             y = fy + (y - H2y) * 0.06 * up * prim;
           }
           // tiny flutter in the tip region
-          const fl = smooth(0.7, 1, u) * cfg.flutter;
-          if (fl > 0 && !reduced) y += fl * Math.sin(t * 6 + u * 40 + v * 9) * (Ww / 900);
+          const fl = smooth(0.7, 1, u) * flutterAmt;
+          if (fl > 0) y += fl * Math.sin(t * flutterRate + u * 40 + v * 9) * (Ww / 900);
         }
         const k = j * (NX + 1) + i;
         vx[k] = x;
@@ -352,7 +373,7 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
   }
 
   /* ---- ASCII conversion ---- */
-  function convert(t: number) {
+  function convert(t: number, reduced: boolean) {
     const ow = off.width, oh = off.height;
     const d = octx.getImageData(0, 0, ow, oh).data;
     // average each 2×2 block → cell luminance (alpha-weighted)
@@ -371,9 +392,9 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
     }
     I.fill(0);
     CH.fill(0);
-    const reduced = reducedMotion.matches;
-    const pulse = reduced ? 1 : 1 + 0.03 * Math.sin(t * 0.8);
-    const shimmerC = reduced ? -1 : ((t % cfg.shimmerEvery) / cfg.shimmerEvery) * 1.3 - 0.15;
+    const pulse = reduced || cfg.mounted ? 1 : 1 + 0.03 * Math.sin(t * 0.8);
+    const every = cfg.mounted ? cfg.shimmerEvery * 2.5 : cfg.shimmerEvery;
+    const shimmerC = reduced ? -1 : ((t % every) / every) * 1.3 - 0.15;
     const L = (i: number, j: number) => lumR[clamp(j, 0, rows - 1) * halfCols + clamp(i, 0, halfCols - 1)];
     const rightCol = Math.round(xRight / cellW);
     const leftStart = Math.round((W / 2 - gap) / cellW) - 1; // right edge column of the left wing
@@ -443,95 +464,106 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
     return [lerp(silver[0], white[0], k), lerp(silver[1], white[1], k), lerp(silver[2], white[2], k)];
   }
 
-  function draw(t: number) {
-    const c = ctx!;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, W, Hh);
-    c.font = font;
-    c.textBaseline = "middle";
-    c.textAlign = "left";
-    const ramp = cfg.ramp;
-    const rm = ramp.length - 1;
-    const GAP = 6;
-    const LEVELS = 12;
+  const LEVELS = 12;
+  const levelRgb: number[] = [];
+  for (let k = 0; k <= LEVELS; k++) {
+    const [r, g, b] = colorOf(0.22 + 0.78 * (k / LEVELS));
+    levelRgb.push(rgb(r, g, b));
+  }
+  const ivoryRgb: number[] = [];
+  for (let k = 0; k <= 4; k++) {
+    const kk = Math.min(1, (k / 4) * 1.1 + 0.15);
+    ivoryRgb.push(rgb(cfg.ivory[0] * kk, cfg.ivory[1] * kk, cfg.ivory[2] * kk));
+  }
+  const GRIT = rgb(70, 70, 76);
+  const rm = rampCodes.length - 1;
+
+  function write(g: GlyphGrid, t: number) {
     const grainStep = Math.floor(t * 2);
-    const styleOf = (key: number) => {
-      if (key >= 200) return "rgb(70,70,76)";
-      if (key >= 100) {
-        const k = Math.min(1, ((key - 100) / 4) * 1.1 + 0.15);
-        return `rgb(${(cfg.ivory[0] * k) | 0},${(cfg.ivory[1] * k) | 0},${(cfg.ivory[2] * k) | 0})`;
-      }
-      const [r, g, b] = colorOf(0.22 + 0.78 * (key / LEVELS));
-      return `rgb(${r | 0},${g | 0},${b | 0})`;
-    };
-    const runs = new Map<number, string[]>();
-    const keyOf = new Int32Array(cols);
-    const glyphOf = new Array<string>(cols);
-    for (let j = 0; j < rows; j++) {
-      const base = j * cols;
-      const y = (j + 0.5) * cellH;
-      for (let i = 0; i < cols; i++) {
-        const idx = base + i;
-        const v = I[idx];
-        if (v >= 0.04) {
-          const boosted = Math.min(1, v * (1 + 0.08 * cfg.shine));
-          glyphOf[i] = CH[idx] ? String.fromCharCode(CH[idx]) : ramp[Math.max(1, Math.round(boosted * rm))];
-          keyOf[i] = Math.round(boosted * LEVELS);
-        } else if (G[idx] > 0.03) {
-          const g = G[idx];
-          glyphOf[i] = ramp[Math.max(1, Math.min(4, Math.round(g * 8)))];
-          keyOf[i] = 100 + Math.min(4, Math.round(g * 4));
-        } else if (grainAt[idx] && hash2(idx, grainStep) < 0.7) {
-          glyphOf[i] = hash2(i, j + grainStep) < 0.5 ? "." : ",";
-          keyOf[i] = 200;
-        } else {
-          keyOf[i] = -1;
-          continue;
-        }
-      }
-      const lastAt = new Map<number, number>();
-      const open = new Map<number, { x: number; s: string }>();
-      for (let i = 0; i < cols; i++) {
-        const key = keyOf[i];
-        if (key < 0) continue;
-        const prev = lastAt.get(key);
-        let run = open.get(key);
-        if (run && prev !== undefined && i - prev <= GAP) run.s += " ".repeat(i - prev - 1) + glyphOf[i];
-        else {
-          if (run) {
-            let list = runs.get(key);
-            if (!list) runs.set(key, (list = []));
-            list.push(`${run.x}|${y}|${run.s}`);
-          }
-          run = { x: i, s: glyphOf[i] };
-          open.set(key, run);
-        }
-        lastAt.set(key, i);
-      }
-      for (const [key, run] of open) {
-        let list = runs.get(key);
-        if (!list) runs.set(key, (list = []));
-        list.push(`${run.x}|${y}|${run.s}`);
-      }
+    const n = cols * rows;
+    for (let idx = 0; idx < n; idx++) {
+      const v = I[idx];
+      if (v >= 0.04) {
+        const boosted = Math.min(1, v * (1 + 0.08 * cfg.shine));
+        g.ch[idx] = CH[idx] ? CH[idx] : rampCodes[Math.max(1, Math.round(boosted * rm))];
+        g.fg[idx] = levelRgb[Math.round(boosted * LEVELS)];
+      } else if (G[idx] > 0.03) {
+        const gl = G[idx];
+        g.ch[idx] = rampCodes[Math.max(1, Math.min(4, Math.round(gl * 8)))];
+        g.fg[idx] = ivoryRgb[Math.min(4, Math.round(gl * 4))];
+      } else if (grainAt[idx] && hash2(idx, grainStep) < 0.7) {
+        const i = idx % cols, j = (idx / cols) | 0;
+        g.ch[idx] = hash2(i, j + grainStep) < 0.5 ? 46 : 44; // . or ,
+        g.fg[idx] = GRIT;
+      } else g.ch[idx] = 0;
     }
-    for (const [key, list] of runs) {
-      c.fillStyle = styleOf(key);
-      for (const item of list) {
-        const a = item.indexOf("|"), b2 = item.indexOf("|", a + 1);
-        c.fillText(item.slice(b2 + 1), Number(item.slice(0, a)) * cellW, Number(item.slice(a + 1, b2)));
-      }
+  }
+
+  function render(g: GlyphGrid, t: number, reduced = false) {
+    if (!ready || !cols) {
+      g.ch.fill(0);
+      return;
     }
+    warp(t, reduced);
+    convert(t, reduced);
+    bloom();
+    write(g, t);
+  }
+
+  return {
+    load,
+    resize,
+    render,
+    get ready() {
+      return ready;
+    },
+  };
+}
+
+/* ---------- canvas wrapper ---------- */
+
+export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsConfig> = {}) {
+  const cfg = { ...WINGS_CONFIG, ...options };
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return () => {};
+  const core = createWingsCore(options);
+  const parent = canvas.parentElement ?? canvas;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 5, cellH = 8, font = "";
+  let grid = makeGrid(0, 0);
+  let raf = 0, lastNow = 0, start = 0, intersecting = true, disposed = false, resizeTimer = 0;
+  const family = () => monoFamily(cfg.fontFamily);
+
+  function layout() {
+    const rect = parent.getBoundingClientRect();
+    W = Math.max(1, Math.round(rect.width));
+    Hh = Math.max(1, Math.round(rect.height));
+    dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
+    const advance = measureAdvance(ctx!, family());
+    const target = window.innerWidth < 768 ? cfg.cellWidthMobile : cfg.cellWidth;
+    const fs = target / advance;
+    font = `${fs.toFixed(2)}px ${family()}`;
+    cellW = target;
+    cellH = fs; // row height = glyph height: no gaps between rows
+    cols = Math.ceil(W / cellW);
+    rows = Math.ceil(Hh / cellH);
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(Hh * dpr);
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${Hh}px`;
+    grid = sizeGrid(grid, cols, rows);
+    core.resize(cols, rows, cellW, cellH);
   }
 
   function render(t: number) {
-    if (!ready) return;
-    warp(t);
-    convert(t);
-    bloom();
-    draw(t);
+    if (!core.ready) return;
+    core.render(grid, t, reducedMotion.matches);
+    const c = ctx!;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, W, Hh);
+    drawGrid(c, grid, { cellW, cellH, font, gap: 6, quant: 0 });
   }
 
-  /* ---- loop ---- */
   function running() {
     return !disposed && intersecting && !document.hidden;
   }
@@ -582,22 +614,21 @@ export function createWings(canvas: HTMLCanvasElement, options: Partial<WingsCon
   document.addEventListener("visibilitychange", onVisibility);
   reducedMotion.addEventListener("change", schedule);
 
-  const img = new Image();
-  img.decoding = "async";
-  img.onload = () => {
-    if (disposed) return;
-    prepare(img);
-    layout();
-    schedule();
-    if ("fonts" in document) {
-      document.fonts.load(`12px ${fontFamily()}`).then(() => {
-        if (disposed) return;
-        layout();
-        schedule();
-      });
-    }
-  };
-  img.src = cfg.src;
+  core
+    .load()
+    .then(() => {
+      if (disposed) return;
+      layout();
+      schedule();
+      if ("fonts" in document) {
+        document.fonts.load(`12px ${family()}`).then(() => {
+          if (disposed) return;
+          layout();
+          schedule();
+        });
+      }
+    })
+    .catch(() => {});
   layout();
 
   return () => {
