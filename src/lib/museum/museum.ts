@@ -15,14 +15,23 @@
    The React wrapper is components/Museum.tsx. The layout is data: map.ts.
    ========================================================================== */
 
-import { edgeChar, rampChar } from "../asciiImage";
+import { createAsciiImageCore, edgeChar, rampChar, type AsciiImageCore } from "../asciiImage";
+import { createBlackHoleCore, type BlackHoleCore } from "../blackhole";
 import { drawGrid, makeGrid, measureAdvance, monoFamily, rgb, sizeGrid, type GlyphGrid } from "../grid";
-import { MUSEUM_MAP, footprint, type Exhibit, type MuseumMap } from "./map";
+import { createHourglassCore, type HourglassCore } from "../hourglass";
+import { createMeadowCore, type MeadowCore } from "../meadow";
+import { createWingsCore, type WingsCore } from "../wings";
+import { CASE_GLASS_H, MUSEUM_MAP, PLANTER_GROWTH, footprint, type Exhibit, type MuseumMap } from "./map";
 
 export const MUSEUM_CONFIG = {
   // Character cell width in CSS px; cell height follows the font's advance.
   cellWidth: 7,
   cellWidthMobile: 8.5,
+  // Cell width the exhibits themselves are drawn at (they bypass the ASCII pass).
+  exhibitCellWidth: 3.4,
+  exhibitCellWidthMobile: 4.2,
+  // Photo for the portrait exhibit.
+  portraitSrc: "/about-photo.jpeg",
   // Offscreen pixels per cell side. 2 gives a little anti-aliasing for the edge pass.
   supersample: 2,
   // Density ramp, dark → bright.
@@ -33,8 +42,8 @@ export const MUSEUM_CONFIG = {
   // Camera: vertical field of view in degrees and the eye's offset from the
   // point it looks at (metres back toward the entrance, metres up).
   fov: 38,
-  camBack: 13,
-  camUp: 14.5,
+  camBack: 11,
+  camUp: 12.5,
   // How quickly the camera settles on the visitor (per second). Reduced motion snaps.
   cameraEase: 5,
   // Visitor movement: acceleration and top speed in m/s, friction per second, body radius.
@@ -102,7 +111,9 @@ const GLASS = 0x7f93a6;
 const PLANTER = 0x4a4a3a;
 const PLANTER_TOP = 0x3a4a2e;
 const FRAME = 0x9a8c6a;
-const CANVAS = 0x4a4642;
+const CANVAS = 0x2a2724;
+const PARTITION_T = 0.35;
+const SPOT = 0x6a5636;
 const DOOR = 0x050505;
 const DOOR_GLOW = 0xff7a1a;
 const CLOAK = 0x6a6080;
@@ -179,6 +190,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     grid = sizeGrid(grid, cols, rows);
     lum = new Float32Array(cols * rows);
     F = Hh / 2 / Math.tan((cfg.fov * Math.PI) / 360);
+    layoutExhibits(advance);
   }
 
   /* ---- maths ---- */
@@ -275,7 +287,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     if (e.kind === "case") {
       box(e.x, e.y, e.x + e.w, e.y + e.h, 0, e.z, PEDESTAL, PEDESTAL_TOP);
       // glass: a translucent-looking lighter box on top, drawn as thin edges
-      const g = 0.06, zt = e.z + 1.5;
+      const g = 0.06, zt = e.z + CASE_GLASS_H;
       for (const [a, b] of [
         [[e.x, e.y], [e.x + e.w, e.y]],
         [[e.x + e.w, e.y], [e.x + e.w, e.y + e.h]],
@@ -305,9 +317,11 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     } else if (e.kind === "wall") {
       const fr = 0.18;
       if (e.wall === "west" || e.wall === "east") {
-        // side walls are nearly edge-on to the camera, so panels hang canted
-        // into the room on a short bracket, the way gallery flags do
+        // side walls are nearly edge-on to the camera, so these pieces hang on a
+        // partition wall that juts into the room and faces the entrance
         const [p0, p1] = panelEnds(e);
+        const px0 = Math.min(p0[0], p1[0]) - 0.3, px1 = Math.max(p0[0], p1[0]) + 0.3;
+        box(e.wall === "west" ? 0 : px0, e.y - PARTITION_T, e.wall === "west" ? px1 : map.room.w, e.y, 0, map.room.wallH - 0.2, WALL_HI, WALL_TOP);
         const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
         const l = Math.hypot(dx, dy) || 1;
         const ux = dx / l, uy = dy / l;
@@ -317,9 +331,11 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
         const nx = -uy * 0.02, ny = ux * 0.02; // nudge the canvas off the frame toward the room
         const sgn = e.wall === "west" ? 1 : -1;
         quad([p0[0] + nx * sgn, p0[1] + ny * sgn, z0], [p1[0] + nx * sgn, p1[1] + ny * sgn, z0], [p1[0] + nx * sgn, p1[1] + ny * sgn, e.z], [p0[0] + nx * sgn, p0[1] + ny * sgn, e.z], CANVAS);
-        // bracket back to the wall at the hinge end
-        const wx = e.wall === "west" ? 0 : map.room.w;
-        quad([wx, p0[1], z0], [p0[0], p0[1], z0], [p0[0], p0[1], e.z], [wx, p0[1], e.z], BASEBOARD);
+        // a warm pool of light on the floor in front of the panel
+        const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2;
+        const px = -uy * sgn, py = ux * sgn; // panel normal into the room
+        const R = 2.2;
+        quad([p0[0], p0[1], 0.002], [p1[0], p1[1], 0.002], [mx + px * R + ux * 1.6, my + py * R + uy * 1.6, 0.002], [mx + px * R - ux * 1.6, my + py * R - uy * 1.6, 0.002], SPOT, 0.45);
       } else {
         quad([e.x - fr, 0.02, z0 - fr], [e.x + e.w + fr, 0.02, z0 - fr], [e.x + e.w + fr, 0.02, e.z + fr], [e.x - fr, 0.02, e.z + fr], FRAME);
         quad([e.x, 0.03, z0], [e.x + e.w, 0.03, z0], [e.x + e.w, 0.03, e.z], [e.x, 0.03, e.z], CANVAS);
@@ -327,12 +343,12 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     }
   }
 
-  /** Ends of a canted side-wall panel on the floor plane: hinge at the wall, swung 30° into the room. */
+  /** Ends of a side panel on the floor plane. Side pieces hang on a short
+      partition that juts out from the wall, so they face the entrance squarely. */
   function panelEnds(e: Exhibit): [V3, V3] {
-    const a = (30 * Math.PI) / 180;
-    if (e.wall === "west") return [[0.05, e.y, 0], [0.05 + e.w * Math.sin(a), e.y + e.w * Math.cos(a), 0]];
-    const x = map.room.w - 0.05;
-    return [[x, e.y, 0], [x - e.w * Math.sin(a), e.y + e.w * Math.cos(a), 0]];
+    if (e.wall === "west") return [[0.3, e.y, 0], [0.3 + e.w, e.y, 0]];
+    const x = map.room.w - 0.3;
+    return [[x, e.y, 0], [x - e.w, e.y, 0]];
   }
 
   /* ---- the visitor: a cloaked figure in a wide-brimmed hat ---- */
@@ -381,6 +397,143 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
       quad([x + bx, y + by, zH + 0.02], ring[k], ring[n], ring[n], k < 5 ? HAT_LIGHT : HAT, 0.1);
     }
     box(x + bx - 0.2, y + by - 0.19, x + bx + 0.2, y + by + 0.19, zH + 0.02, zH + 0.38, HAT, HAT_LIGHT);
+  }
+
+  /* ---- the exhibits themselves: rendered by their own cores into fixed grids,
+          drawn crisply over the room at the projected rect of their surface ---- */
+  interface Mounted {
+    e: Exhibit;
+    grid: GlyphGrid;
+    cols: number;
+    rows: number;
+    /** World corners of the display surface: bottom-left, bottom-right, top-right, top-left. */
+    surface: V3[];
+    render(t: number, now: number, dt: number): void;
+  }
+  const mounted: Mounted[] = [];
+  let exCellW = 3.4, exCellH = 5.5, exFont = "";
+  let hourglass: HourglassCore | null = null, hourSpin = 0;
+  let meadow: MeadowCore | null = null;
+  let wings: WingsCore | null = null;
+  let portrait: AsciiImageCore | null = null, portraitShown = false, lastRipple = 0;
+  let hole: BlackHoleCore | null = null;
+
+  function surfaceOf(e: Exhibit): V3[] {
+    const z0 = e.z0 ?? 0;
+    if (e.kind === "case") {
+      const yc = e.y + e.h * 0.5;
+      return [[e.x + 0.15, yc, e.z + 0.05], [e.x + e.w - 0.15, yc, e.z + 0.05], [e.x + e.w - 0.15, yc, e.z + CASE_GLASS_H - 0.1], [e.x + 0.15, yc, e.z + CASE_GLASS_H - 0.1]];
+    }
+    if (e.kind === "planter") {
+      const yc = e.y + e.h * 0.45;
+      return [[e.x + 0.1, yc, e.z - 0.35], [e.x + e.w - 0.1, yc, e.z - 0.35], [e.x + e.w - 0.1, yc, e.z + PLANTER_GROWTH], [e.x + 0.1, yc, e.z + PLANTER_GROWTH]];
+    }
+    if (e.kind === "door") return [[e.x, 0.02, z0], [e.x + e.w, 0.02, z0], [e.x + e.w, 0.02, e.z], [e.x, 0.02, e.z]];
+    const [p0, p1] = panelEnds(e);
+    const sgn = e.wall === "west" ? 1 : -1;
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy) || 1;
+    const nx = (-dy / l) * 0.04 * sgn, ny = (dx / l) * 0.04 * sgn;
+    return [[p0[0] + nx, p0[1] + ny, z0], [p1[0] + nx, p1[1] + ny, z0], [p1[0] + nx, p1[1] + ny, e.z], [p0[0] + nx, p0[1] + ny, e.z]];
+  }
+
+  function layoutExhibits(advance: number) {
+    exCellW = window.innerWidth < 768 ? cfg.exhibitCellWidthMobile : cfg.exhibitCellWidth;
+    const fs = exCellW / advance;
+    exCellH = fs;
+    exFont = `${fs.toFixed(2)}px ${family()}`;
+    // nominal pixels per metre where the visitor stands; grids are sized once and scaled when drawn
+    const ppm = F / Math.hypot(cfg.camBack, cfg.camUp - 1);
+    mounted.length = 0;
+    for (const e of map.exhibits) {
+      const surface = surfaceOf(e);
+      const wm = Math.hypot(surface[1][0] - surface[0][0], surface[1][1] - surface[0][1]);
+      const hm = surface[3][2] - surface[0][2];
+      const cols = Math.max(8, Math.round((wm * ppm) / exCellW));
+      const rows = Math.max(6, Math.round((hm * ppm) / exCellH));
+      const grid = makeGrid(cols, rows);
+      const m: Mounted = { e, grid, cols, rows, surface, render: () => {} };
+      if (e.id === "hourglass") {
+        hourglass ??= createHourglassCore({ particleCount: 90 });
+        hourglass.resize(cols, rows, exCellW, exCellH);
+        hourglass.setColors(0xfafafa, 0xff6a00, 0x0c0c0c);
+        m.render = (t, now, dt) => {
+          const reduced = reducedMotion.matches;
+          if (!reduced) hourSpin += dt * 0.5;
+          hourglass!.render(grid, Date.now(), t, hourSpin, reduced);
+        };
+      } else if (e.id === "meadow") {
+        meadow ??= createMeadowCore({ horizon: 0.3, starDensity: 0, bladesRange: [140, 260], flowersRange: [26, 40] });
+        meadow.resize(cols, rows, exCellW, exCellH, 0.62);
+        m.render = (t) => {
+          // flowers lean away from the visitor when they stand at the planter
+          if (state.near === e) {
+            const u = clamp((state.x - e.x) / e.w, 0, 1);
+            meadow!.setRepel(u * cols * exCellW, 0, cols * exCellW * 0.2);
+          } else meadow!.setRepel(0, 0, 0);
+          meadow!.render(grid, t, reducedMotion.matches);
+        };
+      } else if (e.id === "wings") {
+        wings ??= createWingsCore({ mounted: true, grain: 0.2 });
+        wings.resize(cols, rows, exCellW, exCellH);
+        wings.load().then(() => schedule()).catch(() => {});
+        m.render = (t) => wings!.render(grid, t, reducedMotion.matches);
+      } else if (e.id === "portrait") {
+        portrait ??= createAsciiImageCore(cfg.portraitSrc, { cellWidth: exCellW, zoom: 1.15 });
+        portrait.resize(cols, rows, exCellW, exCellH);
+        portrait.load().then(() => schedule()).catch(() => {});
+        m.render = (_t, now) => {
+          if (!portraitShown) {
+            if (state.near !== e) {
+              grid.ch.fill(0);
+              return;
+            }
+            portraitShown = true;
+            if (!reducedMotion.matches) portrait!.startIntro(now);
+          }
+          // standing close: a ripple of scrambled characters that settles back
+          if (state.near === e && !state.moving && !reducedMotion.matches && now - lastRipple > 900) {
+            lastRipple = now;
+            portrait!.ripple(cols * exCellW * (0.3 + 0.4 * Math.random()), rows * exCellH * (0.3 + 0.4 * Math.random()), cols * exCellW * 0.22, now);
+          }
+          portrait!.render(grid, now);
+        };
+      } else if (e.id === "blackhole") {
+        hole ??= createBlackHoleCore({ holeSize: 0.22, starDensity: 0.035, parallax: 0, flicker: 0.4 });
+        hole.resize(cols, rows, exCellW, exCellH, false);
+        m.render = (t) => hole!.render(grid, reducedMotion.matches ? 1.5 : t, 0, 0);
+      }
+      mounted.push(m);
+    }
+  }
+
+  const corner = new Float64Array(8);
+  /** Draw every on-screen exhibit over the room. */
+  function drawExhibits(t: number, now: number, dt: number) {
+    const c = ctx!;
+    for (const m of mounted) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, ok = true;
+      for (let k = 0; k < 4; k++) {
+        if (!project(m.surface[k])) {
+          ok = false;
+          break;
+        }
+        corner[k * 2] = P[0];
+        corner[k * 2 + 1] = P[1];
+        if (P[0] < x0) x0 = P[0];
+        if (P[0] > x1) x1 = P[0];
+        if (P[1] < y0) y0 = P[1];
+        if (P[1] > y1) y1 = P[1];
+      }
+      if (!ok || x1 < 0 || y1 < 0 || x0 > W || y0 > Hh) continue;
+      m.render(t, now, dt);
+      const gw = m.cols * exCellW, gh = m.rows * exCellH;
+      const sx = (x1 - x0) / gw, sy = (y1 - y0) / gh;
+      c.setTransform(dpr * sx, 0, 0, dpr * sy, x0 * dpr, y0 * dpr);
+      c.fillStyle = "#0c0c0c";
+      c.fillRect(0, 0, gw, gh);
+      drawGrid(c, m.grid, { cellW: exCellW, cellH: exCellH, font: exFont, gap: 4, quant: 3 });
+    }
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
   /* ---- paint ---- */
@@ -542,9 +695,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
       if (f) {
         const cx = clamp(state.x, f.x0, f.x1), cy = clamp(state.y, f.y0, f.y1);
         d = Math.hypot(state.x - cx, state.y - cy);
-      } else if (e.wall === "west") d = Math.hypot(state.x, state.y - clamp(state.y, e.y, e.y + e.w));
-      else if (e.wall === "east") d = Math.hypot(map.room.w - state.x, state.y - clamp(state.y, e.y, e.y + e.w));
-      else d = Math.hypot(state.y, state.x - clamp(state.x, e.x, e.x + e.w));
+      } else d = Math.hypot(state.y, state.x - clamp(state.x, e.x, e.x + e.w));
       if (d < bd) {
         bd = d;
         best = e;
@@ -631,12 +782,13 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     return !disposed && intersecting && !document.hidden;
   }
 
-  function render(t: number) {
+  function render(t: number, now: number, dt: number) {
     setCamera();
     buildAll();
     paint(t);
     convert();
     draw();
+    drawExhibits(t, now, dt);
   }
 
   function frame(now: number) {
@@ -649,7 +801,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     const dt = lastNow ? Math.min(0.05, (now - lastNow) / 1000) : 0;
     lastNow = now;
     const changed = step(dt);
-    render((now - start) / 1000);
+    render((now - start) / 1000, now, dt);
     if (changed) cfg.onState?.(state);
     raf = requestAnimationFrame(frame);
   }

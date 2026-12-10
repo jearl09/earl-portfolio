@@ -41,7 +41,7 @@ export const PlayPage = () => {
   if (view === "museum") {
     return (
       <div className="bg-[#0C0C0C] text-foreground">
-        <section className="relative h-[100svh] min-h-[560px] overflow-hidden">
+        <section className="relative h-[calc(100svh-41px)] min-h-[520px] overflow-hidden">
           <div className="absolute inset-0">
             <Museum />
           </div>

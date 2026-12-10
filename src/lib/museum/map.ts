@@ -29,6 +29,11 @@ export interface Exhibit {
   wall?: WallSide;
 }
 
+/** Height of the glass above a case's pedestal, metres. */
+export const CASE_GLASS_H = 2.3;
+/** How far the meadow's flowers rise above a planter's rim, metres. */
+export const PLANTER_GROWTH = 1.4;
+
 export interface MuseumMap {
   room: { w: number; h: number; wallH: number };
   spawn: { x: number; y: number };
@@ -60,19 +65,19 @@ export const MUSEUM_MAP: MuseumMap = {
     {
       ...copy("hourglass", "Raymarched signed distance fields; the top bulb holds what is left of the hour."),
       kind: "case",
-      x: 6.2,
-      y: 7.2,
-      w: 1.8,
-      h: 1.8,
-      z: 1.1,
+      x: 5.4,
+      y: 7.0,
+      w: 2.6,
+      h: 2.6,
+      z: 1.0,
     },
     {
       ...copy("meadow", "Seven species rasterised into characters every frame, moving in the wind."),
       kind: "planter",
-      x: 12.0,
-      y: 7.4,
-      w: 4.2,
-      h: 2.2,
+      x: 11.6,
+      y: 7.2,
+      w: 4.8,
+      h: 2.4,
       z: 0.7,
     },
     {
@@ -80,22 +85,22 @@ export const MUSEUM_MAP: MuseumMap = {
       kind: "wall",
       wall: "east",
       x: 22,
-      y: 4.6,
-      w: 6.0,
+      y: 4.2,
+      w: 6.6,
       h: 0.25,
-      z: 3.1,
-      z0: 0.9,
+      z: 3.3,
+      z0: 0.8,
     },
     {
       ...copy("portrait", "Each cell averages the photo under it; a Sobel pass keeps the outlines."),
       kind: "wall",
       wall: "west",
       x: 0,
-      y: 5.4,
-      w: 2.6,
+      y: 5.2,
+      w: 3.2,
       h: 0.25,
-      z: 3.0,
-      z0: 0.8,
+      z: 3.3,
+      z0: 0.7,
     },
   ],
 };
@@ -104,24 +109,20 @@ export const MUSEUM_MAP: MuseumMap = {
 export function footprint(e: Exhibit): { x0: number; y0: number; x1: number; y1: number } | null {
   if (e.kind === "door") return null;
   if (e.kind === "wall") {
-    // side panels hang canted 30° into the room (see museum.ts panelEnds); block the swept strip
-    const a = (30 * Math.PI) / 180;
-    if (e.wall === "west") return { x0: 0, y0: e.y, x1: e.w * Math.sin(a) + 0.1, y1: e.y + e.w * Math.cos(a) };
-    if (e.wall === "east") return { x0: WALL_X(e) - e.w * Math.sin(a) - 0.1, y0: e.y, x1: WALL_X(e), y1: e.y + e.w * Math.cos(a) };
+    // side pieces hang on a partition that juts out from the wall (see museum.ts panelEnds)
+    if (e.wall === "west") return { x0: 0, y0: e.y - 0.5, x1: e.w + 0.7, y1: e.y + 0.1 };
+    if (e.wall === "east") return { x0: e.x - e.w - 0.7, y0: e.y - 0.5, x1: e.x, y1: e.y + 0.1 };
     return null;
   }
   return { x0: e.x, y0: e.y, x1: e.x + e.w, y1: e.y + e.h };
 }
 
-const WALL_X = (e: Exhibit) => e.x;
-
 /** Where the visitor stands to look at a piece: in front of the footprint or against the wall. */
 export function viewpoint(e: Exhibit): { x: number; y: number } {
   if (e.kind === "door") return { x: e.x + e.w / 2, y: 1.6 };
   if (e.kind === "wall") {
-    const a = (30 * Math.PI) / 180;
-    if (e.wall === "west") return { x: (e.w * Math.sin(a)) / 2 + 1.8, y: e.y + (e.w * Math.cos(a)) / 2 + 0.6 };
-    if (e.wall === "east") return { x: e.x - (e.w * Math.sin(a)) / 2 - 1.8, y: e.y + (e.w * Math.cos(a)) / 2 + 0.6 };
+    if (e.wall === "west") return { x: 0.3 + e.w / 2, y: e.y + 1.8 };
+    if (e.wall === "east") return { x: e.x - 0.3 - e.w / 2, y: e.y + 1.8 };
     return { x: e.x + e.w / 2, y: 1.6 };
   }
   return { x: e.x + e.w / 2, y: e.y + e.h + 1.2 };

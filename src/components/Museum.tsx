@@ -82,8 +82,15 @@ export const Museum = ({ className }: MuseumProps) => {
       />
       <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between px-4 pb-3 text-mono text-[10px] uppercase tracking-widest text-muted-foreground md:px-6">
         <span>WASD / arrows to move · click a piece or press E to read · Esc to close</span>
-        <span aria-live="polite" className="text-foreground/80">
-          {near ? `${near.index} · ${near.title}` : ""}
+        <span aria-live="polite" className="max-w-[60%] text-right normal-case tracking-normal text-foreground/80">
+          {near ? (
+            <>
+              <span className="uppercase tracking-widest">{near.index} · {near.title}</span>
+              <span className="hidden md:inline"> — {near.blurb}</span>
+            </>
+          ) : (
+            ""
+          )}
         </span>
       </div>
 
