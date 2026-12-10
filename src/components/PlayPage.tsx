@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { AsciiImage } from "./AsciiImage";
+import { Museum } from "./Museum";
 import { BlackHole } from "./BlackHole";
 import { Hourglass } from "./Hourglass";
 import { Meadow } from "./Meadow";
@@ -46,6 +48,42 @@ const wingsNotes = [
 ];
 
 export const PlayPage = () => {
+  const [view, setView] = useState<"museum" | "list">("museum");
+  const toggle = (
+    <div className="inline-flex border border-border text-mono text-[10px] uppercase tracking-widest" role="group" aria-label="Play view">
+      {(["museum", "list"] as const).map((v) => (
+        <button
+          key={v}
+          type="button"
+          aria-pressed={view === v}
+          onClick={() => setView(v)}
+          className={view === v ? "bg-foreground px-3 py-1.5 text-background" : "px-3 py-1.5 text-muted-foreground transition-colors duration-300 hover:text-foreground"}
+        >
+          {v === "museum" ? "Museum" : "List view"}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (view === "museum") {
+    return (
+      <div className="bg-[#0C0C0C] text-foreground">
+        <section className="relative h-[100svh] min-h-[560px] overflow-hidden">
+          <div className="absolute inset-0">
+            <Museum />
+          </div>
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between px-6 pt-24 md:px-12 md:pt-28">
+            <div className="max-w-md [text-shadow:0_2px_24px_rgba(12,12,12,0.9)]">
+              <h1 className="text-display text-3xl md:text-5xl font-bold tracking-tight">PLAY</h1>
+              <p className="mt-2 text-sm text-foreground/70 md:text-base">Five ASCII experiments, hung in a room you can walk around.</p>
+            </div>
+            <div className="pointer-events-auto">{toggle}</div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="bg-[#0C0C0C] text-foreground">
       {/* Hero: ASCII black hole as the full-viewport backdrop, heading layered on top */}
@@ -81,6 +119,7 @@ export const PlayPage = () => {
             </span>
             <span className="hidden md:inline">Made with code &middot; field: NASA/ESA Hubble UDF 2014</span>
           </div>
+          <div className="mt-6">{toggle}</div>
         </div>
       </header>
 
