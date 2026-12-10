@@ -41,16 +41,16 @@ export const PlayPage = () => {
   if (view === "museum") {
     return (
       <div className="bg-[#0C0C0C] text-foreground">
-        <section className="relative h-[calc(100svh-41px)] min-h-[520px] overflow-hidden">
-          <div className="absolute inset-0">
-            <Museum />
-          </div>
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between px-6 pt-24 md:px-12 md:pt-28">
-            <div className="max-w-md [text-shadow:0_2px_24px_rgba(12,12,12,0.9)]">
-              <h1 className="text-display text-3xl md:text-5xl font-bold tracking-tight">PLAY</h1>
-              <p className="mt-2 text-sm text-foreground/70 md:text-base">Five ASCII experiments, hung in a room you can walk around.</p>
+        <section className="flex h-[calc(100svh-41px)] min-h-[520px] flex-col overflow-hidden" aria-label="Museum">
+          <div className="flex shrink-0 items-end justify-between gap-6 border-b border-border px-6 pb-4 pt-16 md:px-12 md:pt-20">
+            <div>
+              <h1 className="text-display text-3xl font-bold tracking-tight md:text-4xl">PLAY</h1>
+              <p className="mt-1 text-sm text-foreground/70">Five ASCII experiments, hung in a hall you can walk along.</p>
             </div>
-            <div className="pointer-events-auto">{toggle}</div>
+            {toggle}
+          </div>
+          <div className="relative min-h-0 flex-1 overflow-hidden">
+            <Museum />
           </div>
         </section>
       </div>

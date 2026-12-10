@@ -1,129 +1,114 @@
-/* ==========================================================================
-   museum/map.ts — the floor plan. World units are metres; x runs left →
-   right, y runs from the back wall (0) toward the entrance (room.h), z is up.
-   Everything the engine needs about the layout lives here: walls come from
-   the room box, exhibits are rectangles with a kind and, for wall pieces,
-   the wall they hang on.
-   ========================================================================== */
+/**
+ * The museum floor plan: a long gallery hall seen head-on. Everything is in
+ * metres. x runs along the hall from the entrance (0) to the far end; y is
+ * depth from the back wall (0) toward the viewer; z is up.
+ */
+import { experimentById, type Experiment } from "@/data/experiments";
 
 export type ExhibitKind = "case" | "planter" | "wall" | "door";
-export type WallSide = "north" | "west" | "east";
 
 export interface Exhibit {
   id: Experiment["id"];
-  /** Number and title as they appear on the Play page. */
   index: string;
   title: string;
-  /** One line from the piece's notes, read out on the plaque. */
   blurb: string;
   sourceUrl: string;
   kind: ExhibitKind;
-  /** Footprint on the floor (metres). Wall pieces use x/y for their position along the wall. */
+  /** Left edge along the hall and width. */
   x: number;
-  y: number;
   w: number;
-  h: number;
-  /** Height of the base or case; for wall pieces the vertical extent [bottom, top]. */
-  z: number;
-  z0?: number;
-  wall?: WallSide;
+  /** For floor pieces: depth of the front face from the back wall and depth of the piece. */
+  y: number;
+  d: number;
+  /** Floor pieces: height of the base. Wall pieces: vertical extent [z0, z1]. */
+  z0: number;
+  z1: number;
 }
 
-/** Height of the glass above a case's pedestal, metres. */
-export const CASE_GLASS_H = 2.3;
-/** How far the meadow's flowers rise above a planter's rim, metres. */
-export const PLANTER_GROWTH = 1.4;
-
 export interface MuseumMap {
-  room: { w: number; h: number; wallH: number };
+  hall: { length: number; depth: number; wallH: number };
+  /** Where the visitor may walk: depth band [yMin, yMax]. */
+  band: { yMin: number; yMax: number };
   spawn: { x: number; y: number };
   exhibits: Exhibit[];
 }
-
-import { experimentById, type Experiment } from "@/data/experiments";
 
 const copy = (id: Experiment["id"], blurb: string) => {
   const e = experimentById(id);
   return { id, index: e.index, title: e.title, sourceUrl: e.sourceUrl, blurb };
 };
 
+/** Height of the glass above a case's pedestal, metres. */
+export const CASE_GLASS_H = 2.1;
+/** How far the meadow's flowers rise above a planter's rim, metres. */
+export const PLANTER_GROWTH = 1.5;
+
 export const MUSEUM_MAP: MuseumMap = {
-  room: { w: 22, h: 18, wallH: 3.6 },
-  spawn: { x: 11, y: 16.2 },
+  hall: { length: 38, depth: 4.2, wallH: 3.2 },
+  band: { yMin: 1.0, yMax: 3.7 },
+  spawn: { x: 2.4, y: 2.8 },
   exhibits: [
     {
-      ...copy("blackhole", "Shadow, photon ring, Doppler-beamed disk, lensed far side."),
-      kind: "door",
-      wall: "north",
-      x: 9.2,
+      ...copy("portrait", "Each cell averages the photo under it; a Sobel pass keeps the outlines."),
+      kind: "wall",
+      x: 5.4,
+      w: 2.0,
       y: 0,
-      w: 3.6,
-      h: 0.3,
-      z: 3.0,
-      z0: 0,
+      d: 0,
+      z0: 0.95,
+      z1: 2.85,
     },
     {
       ...copy("hourglass", "Raymarched signed distance fields; the top bulb holds what is left of the hour."),
       kind: "case",
-      x: 5.4,
-      y: 7.0,
-      w: 2.6,
-      h: 2.6,
-      z: 1.0,
+      x: 11.0,
+      w: 1.8,
+      y: 0.9,
+      d: 1.2,
+      z0: 0,
+      z1: 0.8,
     },
     {
       ...copy("meadow", "Seven species rasterised into characters every frame, moving in the wind."),
       kind: "planter",
-      x: 11.6,
-      y: 7.2,
+      x: 16.4,
       w: 4.8,
-      h: 2.4,
-      z: 0.7,
+      y: 0.9,
+      d: 1.2,
+      z0: 0,
+      z1: 0.62,
     },
     {
       ...copy("wings", "A photograph warped over a three-bone rig and redrawn as text."),
       kind: "wall",
-      wall: "east",
-      x: 22,
-      y: 4.2,
+      x: 24.2,
       w: 6.6,
-      h: 0.25,
-      z: 3.3,
-      z0: 0.8,
+      y: 0,
+      d: 0,
+      z0: 0.7,
+      z1: 2.95,
     },
     {
-      ...copy("portrait", "Each cell averages the photo under it; a Sobel pass keeps the outlines."),
-      kind: "wall",
-      wall: "west",
-      x: 0,
-      y: 5.2,
-      w: 3.2,
-      h: 0.25,
-      z: 3.3,
-      z0: 0.7,
+      ...copy("blackhole", "Shadow, photon ring, Doppler-beamed disk, lensed far side."),
+      kind: "door",
+      x: 33.2,
+      w: 2.6,
+      y: 0,
+      d: 0,
+      z0: 0,
+      z1: 2.7,
     },
   ],
 };
 
-/** Axis-aligned floor footprint of an exhibit, or null for wall pieces (they have no footprint). */
+/** Floor rectangle the visitor cannot enter, or null for wall pieces. */
 export function footprint(e: Exhibit): { x0: number; y0: number; x1: number; y1: number } | null {
-  if (e.kind === "door") return null;
-  if (e.kind === "wall") {
-    // side pieces hang on a partition that juts out from the wall (see museum.ts panelEnds)
-    if (e.wall === "west") return { x0: 0, y0: e.y - 0.5, x1: e.w + 0.7, y1: e.y + 0.1 };
-    if (e.wall === "east") return { x0: e.x - e.w - 0.7, y0: e.y - 0.5, x1: e.x, y1: e.y + 0.1 };
-    return null;
-  }
-  return { x0: e.x, y0: e.y, x1: e.x + e.w, y1: e.y + e.h };
+  if (e.kind === "case" || e.kind === "planter") return { x0: e.x - 0.05, y0: 0, x1: e.x + e.w + 0.05, y1: e.y + e.d };
+  return null;
 }
 
-/** Where the visitor stands to look at a piece: in front of the footprint or against the wall. */
+/** Where a visitor stands to look at a piece. */
 export function viewpoint(e: Exhibit): { x: number; y: number } {
-  if (e.kind === "door") return { x: e.x + e.w / 2, y: 1.6 };
-  if (e.kind === "wall") {
-    if (e.wall === "west") return { x: 0.3 + e.w / 2, y: e.y + 1.8 };
-    if (e.wall === "east") return { x: e.x - 0.3 - e.w / 2, y: e.y + 1.8 };
-    return { x: e.x + e.w / 2, y: 1.6 };
-  }
-  return { x: e.x + e.w / 2, y: e.y + e.h + 1.2 };
+  if (e.kind === "case" || e.kind === "planter") return { x: e.x + e.w / 2, y: e.y + e.d + 0.8 };
+  return { x: e.x + e.w / 2, y: 2.4 };
 }

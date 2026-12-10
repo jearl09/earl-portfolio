@@ -31,6 +31,8 @@ export const Museum = ({ className }: MuseumProps) => {
     });
     h.setFocused(true);
     handleRef.current = h;
+    // frame time probe: `__museumFrameMs()` in the console reports ms of work per frame
+    (window as unknown as { __museumFrameMs?: () => number }).__museumFrameMs = () => h.frameMs();
     return () => {
       h.dispose();
       handleRef.current = null;
@@ -73,14 +75,16 @@ export const Museum = ({ className }: MuseumProps) => {
   const piece = open ? experimentById(open.id) : null;
 
   return (
-    <div className={cn("relative h-full w-full select-none", className)}>
-      <canvas
-        ref={canvasRef}
-        aria-label="ASCII museum. Use W A S D or the arrow keys to walk, E to read about the nearest piece."
-        className="block h-full w-full cursor-pointer outline-none"
-        onPointerDown={onPointerDown}
-      />
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between px-4 pb-3 text-mono text-[10px] uppercase tracking-widest text-muted-foreground md:px-6">
+    <div className={cn("relative flex h-full w-full select-none flex-col", className)}>
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <canvas
+          ref={canvasRef}
+          aria-label="ASCII museum. Use W A S D or the arrow keys to walk, E to read about the nearest piece."
+          className="block h-full w-full cursor-pointer outline-none"
+          onPointerDown={onPointerDown}
+        />
+      </div>
+      <div className="flex h-8 shrink-0 items-center justify-between gap-4 border-t border-border px-4 text-mono text-[10px] uppercase tracking-widest text-muted-foreground md:px-6">
         <span>WASD / arrows to move · click a piece or press E to read · Esc to close</span>
         <span aria-live="polite" className="max-w-[60%] text-right normal-case tracking-normal text-foreground/80">
           {near ? (

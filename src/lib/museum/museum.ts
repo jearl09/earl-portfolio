@@ -1,57 +1,47 @@
-/* ==========================================================================
-   museum/museum.ts — an explorable ASCII museum. Plain TypeScript, no 3D
-   library, no dependencies.
-
-   Pipeline per frame:
-     1. The room (floor, walls, exhibit bases, the visitor) is a list of
-        flat-shaded 3D quads, projected by a fixed 3/4 camera and painted
-        into a small offscreen canvas: one cell of the character grid is
-        `supersample` × `supersample` pixels there.
-     2. That canvas is read back once and each cell becomes a character:
-        brightness picks a glyph from the ramp, Sobel edges become strokes,
-        the cell keeps the averaged colour.
-     3. The grid is drawn with drawGrid().
-
-   The React wrapper is components/Museum.tsx. The layout is data: map.ts.
-   ========================================================================== */
-
+/**
+ * The Play page museum: a long gallery hall seen head-on, drawn as text.
+ *
+ * The world is not rasterised through a photo-to-ASCII pass. Each cell asks
+ * what surface sits behind it (back wall, floor, side wall) by unprojecting
+ * its centre through a pinhole camera, shades it from the spotlights, and
+ * picks a glyph from that material's own small ramp. Geometry edges are
+ * stroked with line glyphs. Only the visitor and the photo-based pieces go
+ * through a luminance + Sobel pass, at a higher contrast than the room.
+ *
+ * Camera: eye at (cam.x, hall.depth + camBack, camH) looking straight at the
+ * back wall, so the wall is flat on screen, the floor recedes toward it, and
+ * the side walls only show at the ends of the hall.
+ */
 import { createAsciiImageCore, edgeChar, rampChar, type AsciiImageCore } from "../asciiImage";
 import { createBlackHoleCore, type BlackHoleCore } from "../blackhole";
-import { drawGrid, makeGrid, measureAdvance, monoFamily, rgb, sizeGrid, type GlyphGrid } from "../grid";
+import { drawGrid, makeGrid, measureAdvance, monoFamily, scaleRgb, sizeGrid, type GlyphGrid } from "../grid";
 import { createHourglassCore, type HourglassCore } from "../hourglass";
 import { createMeadowCore, type MeadowCore } from "../meadow";
 import { createWingsCore, type WingsCore } from "../wings";
 import { CASE_GLASS_H, MUSEUM_MAP, PLANTER_GROWTH, footprint, type Exhibit, type MuseumMap } from "./map";
 
 export const MUSEUM_CONFIG = {
-  // Character cell width in CSS px; cell height follows the font's advance.
-  cellWidth: 7,
-  cellWidthMobile: 8.5,
-  // Cell width the exhibits themselves are drawn at (they bypass the ASCII pass).
+  // CSS px per cell for the room; the exhibits draw at their own finer cell.
+  cellWidth: 8,
+  cellWidthMobile: 9,
   exhibitCellWidth: 3.4,
   exhibitCellWidthMobile: 4.2,
-  // Photo for the portrait exhibit.
   portraitSrc: "/about-photo.jpeg",
-  // Offscreen pixels per cell side. 2 gives a little anti-aliasing for the edge pass.
-  supersample: 2,
-  // Density ramp, dark → bright.
-  ramp: " .'`^,:;Il!i~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$",
-  // Cells darker than this stay empty; Sobel magnitude above this uses a stroke glyph.
-  darkThreshold: 0.045,
-  edgeThreshold: 0.26,
-  // Camera: vertical field of view in degrees and the eye's offset from the
-  // point it looks at (metres back toward the entrance, metres up).
-  fov: 38,
-  camBack: 11,
-  camUp: 12.5,
+  // Camera: metres behind the front of the hall, eye height, and the zoom,
+  // given as the share of the canvas height the back wall fills.
+  camBack: 14,
+  camH: 1.7,
+  wallFrac: 0.46,
+  // Rows of ceiling kept above the wall top.
+  topMargin: 2,
   // How quickly the camera settles on the visitor (per second). Reduced motion snaps.
   cameraEase: 5,
   // Visitor movement: acceleration and top speed in m/s, friction per second, body radius.
-  accel: 26,
-  maxSpeed: 3.6,
-  friction: 11,
-  playerRadius: 0.32,
-  // Frame-rate cap. The ASCII pass is CPU work; 30 keeps laptops cool.
+  accel: 30,
+  maxSpeed: 3.2,
+  friction: 10,
+  playerRadius: 0.3,
+  // Frame-rate cap. 30 keeps laptops cool.
   maxFps: 30,
   maxDpr: 2,
   fontFamily: null as string | null,
@@ -87,93 +77,89 @@ export interface MuseumHandle {
   walkTo(x: number, y: number): void;
   /** The exhibit drawn under a canvas point (CSS px), if any. */
   exhibitAt(px: number, py: number): Exhibit | null;
-  /** Floor point under a canvas point (CSS px), or null above the horizon. */
+  /** Floor point under a canvas point (CSS px), or null if the point is not on the floor. */
   floorAt(px: number, py: number): { x: number; y: number } | null;
+  /** Smoothed frame time of the last frames, ms of work per frame. */
+  frameMs(): number;
   readonly state: MuseumState;
 }
 
-type V3 = [number, number, number];
-type Quad = { pts: V3[]; color: number; emissive?: number; owner?: Exhibit };
 type Rect = { x0: number; y0: number; x1: number; y1: number };
 
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
-
-/* ---------- colours (0xRRGGBB) ---------- */
-const FLOOR_A = 0x262320;
-const FLOOR_B = 0x201e1c;
-const WALL = 0x3a3c44;
-const WALL_HI = 0x5c6070;
-const WALL_TOP = 0x6a6e7c;
-const BASEBOARD = 0x2c2d33;
-const PEDESTAL = 0x6e6a62;
-const PEDESTAL_TOP = 0x8d887e;
-const GLASS = 0x7f93a6;
-const PLANTER = 0x4a4a3a;
-const PLANTER_TOP = 0x3a4a2e;
-const FRAME = 0x9a8c6a;
-const CANVAS = 0x2a2724;
-const PARTITION_T = 0.35;
-const SPOT = 0x6a5636;
-const DOOR = 0x050505;
-const DOOR_GLOW = 0xff7a1a;
-const CLOAK = 0x6a6080;
-const CLOAK_LIGHT = 0x9288a8;
-const HAT = 0x3c3748;
-const HAT_LIGHT = 0x5e5876;
-const FACE = 0xd9c6a8;
-
+const hash = (i: number, j: number) => {
+  let h = (i * 374761393 + j * 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
 function mixRgb(a: number, b: number, t: number) {
-  const m = (x: number, y: number) => x + (y - x) * t;
-  return rgb(m((a >> 16) & 255, (b >> 16) & 255), m((a >> 8) & 255, (b >> 8) & 255), m(a & 255, b & 255));
+  const r = ((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t;
+  const g = ((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t;
+  const bl = (a & 255) + ((b & 255) - (a & 255)) * t;
+  return (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(bl);
 }
 
-/** Scale a packed colour. */
-function shade(c: number, k: number) {
-  return rgb(((c >> 16) & 255) * k, ((c >> 8) & 255) * k, (c & 255) * k);
-}
+/* ---- materials: each has a small ramp and a colour; shade 0..1 picks the glyph ---- */
+const WALL_RAMP = " .:-=";
+const BOX_RAMP = " .:=#";
+const PLAYER_RAMP = " .:-=+*#%@";
+const FLOOR = 0x5a534a;
+const WALL = 0x6e7686;
+const SIDE = 0x5c6372;
+const LINE = 0x8a8f9c;
+const BASEBOARD = 0x5a5e68;
+const PEDESTAL = 0x9a9282;
+const PLANTER = 0x7c7a66;
+const PLANTER_TOP = 0x74805c;
+const GLASS = 0x9fb4c8;
+const DOOR_FRAME = 0xb08a5a;
+const GOLD = 0xc9a85a;
+const BRASS = 0xb59b5a;
+const PLATE = 0x7a7f8a;
+const GLOW = 0xff7a1a;
+const SHADOW = 0x2e2b27;
+const BG = 0x0c0c0c;
 
 export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions = {}): MuseumHandle {
   const cfg = { ...MUSEUM_CONFIG, ...options };
-  const map = options.map ?? MUSEUM_MAP;
-  const ctx = canvas.getContext("2d", { alpha: true });
-  const off = document.createElement("canvas");
-  const octx = off.getContext("2d", { willReadFrequently: true });
-  const noop: MuseumHandle = { dispose() {}, setFocused() {}, setAxis() {}, walkTo() {}, exhibitAt: () => null, floorAt: () => null, state: { x: 0, y: 0, facing: "n", moving: false, near: null } };
-  if (!ctx || !octx) return noop;
-
-  const parent = canvas.parentElement ?? canvas;
+  const map = cfg.map ?? MUSEUM_MAP;
+  const hall = map.hall;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const parent = canvas.parentElement ?? document.body;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const K = cfg.supersample;
+  const family = () => monoFamily(cfg.fontFamily);
 
-  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 7, cellH = 11, font = "";
-  let grid = makeGrid(0, 0);
-  let lum = new Float32Array(0);
+  let W = 0, Hh = 0, dpr = 1, cols = 0, rows = 0, cellW = 7, cellH = 12, font = "", F = 100, yh = 0;
   let raf = 0, lastNow = 0, start = 0, intersecting = true, disposed = false, resizeTimer = 0, focused = false;
+  let grid = makeGrid(1, 1);
+  let frameAvg = 0;
+  // line glyphs: box drawing if the font has it at the same advance, else ASCII
+  let L_H = "-", L_V = "|", L_TL = "+", L_TR = "+", L_BL = "+", L_BR = "+", L_D1 = "/", L_D2 = "\\", L_DOT = ".", L_DBL = "=";
 
-  /* ---- visitor ---- */
-  const state: MuseumState = { x: map.spawn.x, y: map.spawn.y, facing: "n", moving: false, near: null };
-  let vx = 0, vy = 0;
-  let walkPhase = 0;
+  /* ---- state ---- */
+  const state: MuseumState = { x: map.spawn.x, y: map.spawn.y, facing: "s", moving: false, near: null };
+  let vx = 0, vy = 0, walkPhase = 0;
+  const cam = { x: map.spawn.x, init: false };
   const keys = new Set<string>();
   const axis = { x: 0, y: 0 };
   let goal: { x: number; y: number } | null = null;
 
   /* ---- camera ---- */
-  const cam = { x: state.x, y: state.y };
-  let camInit = false;
-  const eye: V3 = [0, 0, 0];
-  let fwd: V3 = [0, 1, 0], right: V3 = [1, 0, 0], up: V3 = [0, 0, 1];
-  let F = 1; // focal length in CSS px
-  const light: V3 = norm([-0.35, -0.45, 0.82]);
-
-  const family = () => monoFamily(cfg.fontFamily);
+  const eyeY = () => hall.depth + cfg.camBack;
+  const depthWall = () => eyeY();
+  /** Screen x of world x at depth d. */
+  const sx = (x: number, d: number) => W / 2 + ((x - cam.x) * F) / d;
+  /** Screen y of world z at depth d. */
+  const sy = (z: number, d: number) => yh - ((z - cfg.camH) * F) / d;
+  const ppm = (d: number) => F / d;
 
   function layout() {
     const rect = parent.getBoundingClientRect();
     W = Math.max(1, Math.round(rect.width));
     Hh = Math.max(1, Math.round(rect.height));
     dpr = Math.min(window.devicePixelRatio || 1, cfg.maxDpr);
-    const advance = measureAdvance(ctx!, family());
+    const c = ctx!;
+    const advance = measureAdvance(c, family());
     const target = window.innerWidth < 768 ? cfg.cellWidthMobile : cfg.cellWidth;
     cols = Math.max(1, Math.floor(W / target));
     cellW = W / cols;
@@ -185,229 +171,330 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     canvas.height = Math.round(Hh * dpr);
     canvas.style.width = `${W}px`;
     canvas.style.height = `${Hh}px`;
-    off.width = cols * K;
-    off.height = rows * K;
     grid = sizeGrid(grid, cols, rows);
-    lum = new Float32Array(cols * rows);
-    F = Hh / 2 / Math.tan((cfg.fov * Math.PI) / 360);
-    layoutExhibits(advance);
-  }
-
-  /* ---- maths ---- */
-  function norm(v: V3): V3 {
-    const l = Math.hypot(v[0], v[1], v[2]) || 1;
-    return [v[0] / l, v[1] / l, v[2] / l];
-  }
-  function cross(a: V3, b: V3): V3 {
-    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-  }
-  function dot(a: V3, b: V3) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  }
-
-  function setCamera() {
-    const tx = cam.x, ty = cam.y;
-    eye[0] = tx;
-    eye[1] = ty + cfg.camBack;
-    eye[2] = cfg.camUp;
-    fwd = norm([0, ty - eye[1], 0.9 - eye[2]]);
-    right = norm(cross([0, 0, 1], fwd)); // +x on screen-right
-    up = cross(fwd, right);
-  }
-
-  const P = new Float64Array(3);
-  /** World → screen (CSS px). Returns false when the point is behind the eye. */
-  function project(p: V3) {
-    const dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
-    const z = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-    if (z < 0.05) return false;
-    const x = dx * right[0] + dy * right[1] + dz * right[2];
-    const y = dx * up[0] + dy * up[1] + dz * up[2];
-    P[0] = W / 2 + (x / z) * F;
-    P[1] = Hh / 2 - (y / z) * F;
-    P[2] = z;
-    return true;
-  }
-
-  /* ---- scene ---- */
-  const quads: Quad[] = [];
-  let owner: Exhibit | undefined;
-  function quad(a: V3, b: V3, c: V3, d: V3, color: number, emissive = 0) {
-    quads.push({ pts: [a, b, c, d], color, emissive, owner });
-  }
-  /** Screen bounding box of each exhibit's quads, refreshed every frame for hit-testing. */
-  const rects = new Map<Exhibit, Rect>();
-  /** Axis-aligned box on the floor: top face plus the three faces the camera can see. */
-  function box(x0: number, y0: number, x1: number, y1: number, z0: number, z1: number, side: number, top: number) {
-    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], top);
-    quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], side); // front (toward the entrance)
-    if (cam.x > x1) quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], side);
-    if (cam.x < x0) quad([x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], side);
-  }
-
-  function buildStatic() {
-    const { w, h, wallH } = map.room;
-    // floor tiles, 1 m, two tones with a thin dark seam
-    for (let ty = 0; ty < h; ty++) {
-      for (let tx = 0; tx < w; tx++) {
-        const c = (tx + ty) & 1 ? FLOOR_A : FLOOR_B;
-        quad([tx, ty, 0], [tx + 1, ty, 0], [tx + 1, ty + 1, 0], [tx, ty + 1, 0], c);
-      }
-    }
-    // walls: back (north) and the two sides, with a lighter cap and a baseboard
-    const T = 0.3;
-    const BANDS = 14;
-    const bandColor = (k: number) => mixRgb(WALL, WALL_HI, k / (BANDS - 1));
-    for (let k = 0; k < BANDS; k++) {
-      const z0 = (k / BANDS) * wallH, z1 = ((k + 1) / BANDS) * wallH;
-      quad([0, 0, z0], [w, 0, z0], [w, 0, z1], [0, 0, z1], bandColor(k));
-      quad([0, 0, z0], [0, h, z0], [0, h, z1], [0, 0, z1], bandColor(k));
-      quad([w, 0, z0], [w, h, z0], [w, h, z1], [w, 0, z1], bandColor(k));
-    }
-    quad([0, -T, wallH], [w, -T, wallH], [w, 0, wallH], [0, 0, wallH], WALL_TOP);
-    quad([-T, 0, wallH], [0, 0, wallH], [0, h, wallH], [-T, h, wallH], WALL_TOP);
-    quad([w, 0, wallH], [w + T, 0, wallH], [w + T, h, wallH], [w, h, wallH], WALL_TOP);
-    quad([0, 0.01, 0], [w, 0.01, 0], [w, 0.01, 0.25], [0, 0.01, 0.25], BASEBOARD);
-    quad([0.01, 0, 0], [0.01, h, 0], [0.01, h, 0.25], [0.01, 0, 0.25], BASEBOARD);
-    quad([w - 0.01, 0, 0], [w - 0.01, h, 0], [w - 0.01, h, 0.25], [w - 0.01, 0, 0.25], BASEBOARD);
-    // front rail: a low kerb so the entrance edge reads
-    quad([0, h, 0], [w, h, 0], [w, h, 0.18], [0, h, 0.18], BASEBOARD);
-    quad([0, h, 0.18], [w, h, 0.18], [w, h + 0.2, 0.18], [0, h + 0.2, 0.18], WALL_TOP);
-
-    for (const e of map.exhibits) {
-      owner = e;
-      buildExhibit(e);
-    }
-    owner = undefined;
-  }
-
-  /** Placeholder geometry for each exhibit; phase 3 composites the real pieces over these. */
-  function buildExhibit(e: Exhibit) {
-    const z0 = e.z0 ?? 0;
-    if (e.kind === "case") {
-      box(e.x, e.y, e.x + e.w, e.y + e.h, 0, e.z, PEDESTAL, PEDESTAL_TOP);
-      // glass: a translucent-looking lighter box on top, drawn as thin edges
-      const g = 0.06, zt = e.z + CASE_GLASS_H;
-      for (const [a, b] of [
-        [[e.x, e.y], [e.x + e.w, e.y]],
-        [[e.x + e.w, e.y], [e.x + e.w, e.y + e.h]],
-        [[e.x + e.w, e.y + e.h], [e.x, e.y + e.h]],
-        [[e.x, e.y + e.h], [e.x, e.y]],
-      ] as [number, number][][]) {
-        quad([a[0], a[1], e.z], [b[0], b[1], e.z], [b[0], b[1], e.z + g], [a[0], a[1], e.z + g], GLASS, 0.3);
-        quad([a[0], a[1], zt - g], [b[0], b[1], zt - g], [b[0], b[1], zt], [a[0], a[1], zt], GLASS, 0.3);
-      }
-      for (const [px, py] of [
-        [e.x, e.y],
-        [e.x + e.w, e.y],
-        [e.x + e.w, e.y + e.h],
-        [e.x, e.y + e.h],
-      ]) {
-        quad([px - g / 2, py, e.z], [px + g / 2, py, e.z], [px + g / 2, py, zt], [px - g / 2, py, zt], GLASS, 0.3);
-      }
-    } else if (e.kind === "planter") {
-      box(e.x, e.y, e.x + e.w, e.y + e.h, 0, e.z, PLANTER, PLANTER_TOP);
-    } else if (e.kind === "door") {
-      // a dark opening in the back wall with a faint warm rim
-      const r = 0.12, yy = 0.02;
-      quad([e.x, yy, z0], [e.x + e.w, yy, z0], [e.x + e.w, yy, e.z], [e.x, yy, e.z], DOOR, 1);
-      quad([e.x - r, yy, z0], [e.x, yy, z0], [e.x, yy, e.z + r], [e.x - r, yy, e.z + r], DOOR_GLOW, 0.5);
-      quad([e.x + e.w, yy, z0], [e.x + e.w + r, yy, z0], [e.x + e.w + r, yy, e.z + r], [e.x + e.w, yy, e.z + r], DOOR_GLOW, 0.5);
-      quad([e.x, yy, e.z], [e.x + e.w, yy, e.z], [e.x + e.w, yy, e.z + r], [e.x, yy, e.z + r], DOOR_GLOW, 0.5);
-    } else if (e.kind === "wall") {
-      const fr = 0.18;
-      if (e.wall === "west" || e.wall === "east") {
-        // side walls are nearly edge-on to the camera, so these pieces hang on a
-        // partition wall that juts into the room and faces the entrance
-        const [p0, p1] = panelEnds(e);
-        const px0 = Math.min(p0[0], p1[0]) - 0.3, px1 = Math.max(p0[0], p1[0]) + 0.3;
-        box(e.wall === "west" ? 0 : px0, e.y - PARTITION_T, e.wall === "west" ? px1 : map.room.w, e.y, 0, map.room.wallH - 0.2, WALL_HI, WALL_TOP);
-        const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
-        const l = Math.hypot(dx, dy) || 1;
-        const ux = dx / l, uy = dy / l;
-        const A: V3 = [p0[0] - ux * fr, p0[1] - uy * fr, z0 - fr];
-        const B: V3 = [p1[0] + ux * fr, p1[1] + uy * fr, z0 - fr];
-        quad(A, B, [B[0], B[1], e.z + fr], [A[0], A[1], e.z + fr], FRAME);
-        const nx = -uy * 0.02, ny = ux * 0.02; // nudge the canvas off the frame toward the room
-        const sgn = e.wall === "west" ? 1 : -1;
-        quad([p0[0] + nx * sgn, p0[1] + ny * sgn, z0], [p1[0] + nx * sgn, p1[1] + ny * sgn, z0], [p1[0] + nx * sgn, p1[1] + ny * sgn, e.z], [p0[0] + nx * sgn, p0[1] + ny * sgn, e.z], CANVAS);
-        // a warm pool of light on the floor in front of the panel
-        const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2;
-        const px = -uy * sgn, py = ux * sgn; // panel normal into the room
-        const R = 2.2;
-        quad([p0[0], p0[1], 0.002], [p1[0], p1[1], 0.002], [mx + px * R + ux * 1.6, my + py * R + uy * 1.6, 0.002], [mx + px * R - ux * 1.6, my + py * R - uy * 1.6, 0.002], SPOT, 0.45);
-      } else {
-        quad([e.x - fr, 0.02, z0 - fr], [e.x + e.w + fr, 0.02, z0 - fr], [e.x + e.w + fr, 0.02, e.z + fr], [e.x - fr, 0.02, e.z + fr], FRAME);
-        quad([e.x, 0.03, z0], [e.x + e.w, 0.03, z0], [e.x + e.w, 0.03, e.z], [e.x, 0.03, e.z], CANVAS);
-      }
-    }
-  }
-
-  /** Ends of a side panel on the floor plane. Side pieces hang on a short
-      partition that juts out from the wall, so they face the entrance squarely. */
-  function panelEnds(e: Exhibit): [V3, V3] {
-    if (e.wall === "west") return [[0.3, e.y, 0], [0.3 + e.w, e.y, 0]];
-    const x = map.room.w - 0.3;
-    return [[x, e.y, 0], [x - e.w, e.y, 0]];
-  }
-
-  /* ---- the visitor: a cloaked figure in a wide-brimmed hat ---- */
-  function buildVisitor(t: number) {
-    const { x, y, facing, moving } = state;
-    const breathe = reducedMotion.matches ? 0 : 0.012 * Math.sin(t * 2.1);
-    const frame = moving ? walkPhase : 0; // 0..4 cycle
-    const bob = moving ? 0.035 * Math.abs(Math.sin(frame * Math.PI)) : 0;
-    const sway = moving ? 0.05 * Math.sin(frame * Math.PI) : 0;
-    const r = right; // billboard axis across the screen
-    const hw = 0.42 * (1 + breathe); // cloak half-width at the hem
-    const sw = 0.25; // shoulder half-width
-    const zH = 1.95 + bob; // head height
-    const zS = 1.55 + bob; // shoulders
-    const at = (ox: number, z: number): V3 => [x + r[0] * ox, y + r[1] * ox, z];
-    // feet: two dark pads alternating out from the hem when walking
-    if (moving) {
-      const step = 0.16 * Math.sin(frame * Math.PI);
-      const f = facing === "e" ? 1 : facing === "w" ? -1 : 0;
-      const g = facing === "s" ? 1 : facing === "n" ? -1 : 0;
-      quad([x + 0.1 + f * step - 0.07, y + g * step - 0.06, 0.02], [x + 0.1 + f * step + 0.07, y + g * step - 0.06, 0.02], [x + 0.1 + f * step + 0.07, y + g * step + 0.06, 0.02], [x + 0.1 + f * step - 0.07, y + g * step + 0.06, 0.02], HAT);
-      quad([x - 0.1 - f * step - 0.07, y - g * step - 0.06, 0.02], [x - 0.1 - f * step + 0.07, y - g * step - 0.06, 0.02], [x - 0.1 - f * step + 0.07, y - g * step + 0.06, 0.02], [x - 0.1 - f * step - 0.07, y - g * step + 0.06, 0.02], HAT);
-    }
-    // cloak: a trapezoid from the hem to the shoulders, lit side toward the light
-    quad(at(-hw + sway, 0.03), at(hw + sway, 0.03), at(sw, zS), at(-sw, zS), CLOAK, 0.1);
-    quad(at(-hw + sway, 0.03), at(-hw * 0.3 + sway, 0.03), at(-sw * 0.3, zS), at(-sw, zS), CLOAK_LIGHT, 0.1);
-    // collar and the face under the brim: visible when facing the entrance, half when sideways
-    const faceK = facing === "s" ? 1 : facing === "n" ? 0 : 0.5;
-    if (faceK > 0) {
-      const fx = facing === "e" ? 0.06 : facing === "w" ? -0.06 : 0;
-      quad(at(fx - 0.11 * faceK, zS + 0.06), at(fx + 0.11 * faceK, zS + 0.06), at(fx + 0.11 * faceK, zH - 0.05), at(fx - 0.11 * faceK, zH - 0.05), FACE, 0.35);
+    F = (cfg.wallFrac * Hh * depthWall()) / hall.wallH;
+    yh = cfg.topMargin * cellH + ((hall.wallH - cfg.camH) * F) / depthWall();
+    // does the font carry box drawing at the mono advance?
+    c.font = font;
+    const m = c.measureText("M").width;
+    const box = Math.abs(c.measureText("─").width - m) < m * 0.08 && Math.abs(c.measureText("│").width - m) < m * 0.08;
+    if (box) {
+      L_H = "─"; L_V = "│"; L_TL = "┌"; L_TR = "┐"; L_BL = "└"; L_BR = "┘"; L_DBL = "═";
     } else {
-      quad(at(-0.12, zS + 0.06), at(0.12, zS + 0.06), at(0.12, zH - 0.05), at(-0.12, zH - 0.05), HAT, 0.1);
+      L_H = "-"; L_V = "|"; L_TL = "+"; L_TR = "+"; L_BL = "+"; L_BR = "+"; L_DBL = "=";
     }
-    // hat: a wide flat brim (a 10-gon on the floor plane at head height) and a crown
-    const bx = facing === "e" ? 0.05 : facing === "w" ? -0.05 : 0;
-    const by = facing === "s" ? 0.06 : facing === "n" ? -0.06 : 0;
-    const R = 0.56;
-    const ring: V3[] = [];
-    for (let k = 0; k < 10; k++) {
-      const a = (k / 10) * Math.PI * 2;
-      ring.push([x + bx + Math.cos(a) * R, y + by + Math.sin(a) * R * 0.95, zH + 0.02 + Math.sin(a) * 0.03]);
-    }
-    for (let k = 0; k < 10; k++) {
-      const n = (k + 1) % 10;
-      quad([x + bx, y + by, zH + 0.02], ring[k], ring[n], ring[n], k < 5 ? HAT_LIGHT : HAT, 0.1);
-    }
-    box(x + bx - 0.2, y + by - 0.19, x + bx + 0.2, y + by + 0.19, zH + 0.02, zH + 0.38, HAT, HAT_LIGHT);
+    L_D1 = "/"; L_D2 = "\\";
+    L_DOT = Math.abs(c.measureText("·").width - m) < m * 0.08 ? "·" : ".";
+    layoutExhibits(advance);
+    cam.init = false;
   }
 
-  /* ---- the exhibits themselves: rendered by their own cores into fixed grids,
-          drawn crisply over the room at the projected rect of their surface ---- */
+  function setCamera(dt: number) {
+    const half = (W / 2) * (depthWall() / F);
+    const target = hall.length < 2 * half ? hall.length / 2 : clamp(state.x, half, hall.length - half);
+    if (!cam.init || reducedMotion.matches) {
+      cam.x = target;
+      cam.init = true;
+    } else {
+      const k = 1 - Math.exp(-cfg.cameraEase * dt);
+      cam.x += (target - cam.x) * k;
+    }
+  }
+
+  /* ---- lights ---- */
+  type Light = { x: number; y: number; w: number; door: boolean };
+  const lights: Light[] = map.exhibits.map((e) => ({
+    x: e.x + e.w / 2,
+    y: e.kind === "wall" || e.kind === "door" ? 1.1 : e.y + e.d + 0.9,
+    w: e.w,
+    door: e.kind === "door",
+  }));
+
+  /** Spot cone on the back wall at (x, z): narrow at the ceiling, wide at the floor. */
+  function wallLight(x: number, z: number) {
+    let s = 0;
+    const zt = z / hall.wallH;
+    for (const l of lights) {
+      const sig = l.w * 0.35 + 0.5 + 1.3 * (1 - zt);
+      const dx = x - l.x;
+      s += 0.72 * Math.exp(-(dx * dx) / (2 * sig * sig)) * (0.5 + 0.5 * zt);
+    }
+    return s;
+  }
+  /** Pools on the floor; returns [brightness, warmth from the door]. */
+  function floorLight(x: number, y: number): [number, number] {
+    let s = 0, warm = 0;
+    for (const l of lights) {
+      const rx = l.w / 2 + 1.1, ry = 1.0;
+      const dx = (x - l.x) / rx, dy = (y - l.y) / ry;
+      const k = Math.exp(-(dx * dx + dy * dy) * 1.4);
+      if (l.door) {
+        const dx2 = (x - l.x) / 2.4, dy2 = (y - 1.3) / 2.0;
+        const k2 = Math.exp(-(dx2 * dx2 + dy2 * dy2) * 1.6);
+        s += 0.6 * k2;
+        warm += k2;
+      } else s += 0.46 * k;
+    }
+    return [s, Math.min(1, warm)];
+  }
+
+  /* ---- the world pass: one glyph per cell from the surface behind it ---- */
+  function put(c: number, r: number, ch: string, color: number) {
+    if (c < 0 || r < 0 || c >= cols || r >= rows) return;
+    const i = r * cols + c;
+    grid.ch[i] = ch.charCodeAt(0);
+    grid.fg[i] = color;
+  }
+  function clearCell(c: number, r: number) {
+    if (c < 0 || r < 0 || c >= cols || r >= rows) return;
+    grid.ch[r * cols + c] = 0;
+  }
+
+  function paintWorld() {
+    const ex = cam.x, ez = cfg.camH, ey = eyeY(), dw = depthWall();
+    const L = hall.length;
+    const shx = state.x, shy = state.y;
+    for (let r = 0; r < rows; r++) {
+      const py = (r + 0.5) * cellH;
+      for (let c = 0; c < cols; c++) {
+        const px = (c + 0.5) * cellW;
+        const i = r * cols + c;
+        grid.ch[i] = 0;
+        const nx = (px - W / 2) / F, nz = (yh - py) / F; // ray direction per unit depth
+        // back wall
+        const xw = ex + nx * dw, zw = ez + nz * dw;
+        if (xw >= 0 && xw <= L && zw >= 0 && zw <= hall.wallH) {
+          const s = 0.27 + 0.06 * (zw / hall.wallH) + wallLight(xw, zw);
+          const lv = clamp(s + (hash(c, r) - 0.5) * 0.1, 0, 1);
+          const g = rampChar(WALL_RAMP, lv);
+          if (g !== " ") {
+            grid.ch[i] = g.charCodeAt(0);
+            grid.fg[i] = scaleRgb(WALL, 0.5 + 0.5 * lv);
+          }
+          continue;
+        }
+        // floor
+        if (nz < 0) {
+          const d = -ez / nz;
+          if (d <= dw) {
+            const xf = ex + nx * d, yf = ey - d;
+            if (xf >= 0 && xf <= L) {
+              const [pool, warm] = floorLight(xf, yf);
+              let s = 0.07 + pool;
+              const gx = Math.abs(xf / 2 - Math.round(xf / 2)) * 2, gy = Math.abs(yf / 2 - Math.round(yf / 2)) * 2;
+              const onGrid = gx < 0.05 || gy < 0.07;
+              // the visitor's shadow
+              const dx = xf - shx, dy = yf - shy;
+              const shadow = Math.exp(-(dx * dx) / 0.16 - (dy * dy) / 0.04);
+              s *= 1 - 0.9 * shadow;
+              const lv = clamp(s + (hash(c, r + 7) - 0.5) * 0.14, 0, 1);
+              let g = lv < 0.1 ? " " : lv < 0.22 ? L_DOT : lv < 0.42 ? "." : lv < 0.6 ? "," : "`";
+              let col = scaleRgb(mixRgb(FLOOR, GLOW, warm * 0.8), 0.35 + 0.65 * Math.min(1, s * 1.4));
+              if (onGrid && s < 0.5) {
+                g = L_DOT;
+                col = scaleRgb(FLOOR, 0.45 + pool);
+              }
+              if (shadow > 0.45) {
+                g = ".";
+                col = SHADOW;
+              }
+              if (g !== " ") {
+                grid.ch[i] = g.charCodeAt(0);
+                grid.fg[i] = col;
+              }
+              continue;
+            }
+          }
+        }
+        // side walls at the ends of the hall
+        let d = 0;
+        if (nx < 0 && ex > 0) d = -ex / nx;
+        else if (nx > 0 && ex < L) d = (L - ex) / nx;
+        if (d > 0 && d <= dw) {
+          const zs = ez + nz * d, ys = ey - d;
+          if (zs >= 0 && zs <= hall.wallH && ys >= 0 && ys <= hall.depth) {
+            const s = 0.12 + 0.06 * (zs / hall.wallH) + 0.1 * (1 - ys / hall.depth);
+            const lv = clamp(s + (hash(c, r + 3) - 0.5) * 0.08, 0, 1);
+            const g = rampChar(WALL_RAMP, lv);
+            if (g !== " ") {
+              grid.ch[i] = g.charCodeAt(0);
+              grid.fg[i] = scaleRgb(SIDE, 0.45 + 0.55 * lv);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* ---- line glyphs from geometry edges ---- */
+  function cellOf(px: number, py: number): [number, number] {
+    return [Math.floor(px / cellW), Math.floor(py / cellH)];
+  }
+  /** Stroke a screen-space line (CSS px) with glyphs chosen from its slope. */
+  function line(x0: number, y0: number, x1: number, y1: number, color: number, glyph?: string) {
+    const [c0, r0] = cellOf(x0, y0), [c1, r1] = cellOf(x1, y1);
+    const dc = c1 - c0, dr = r1 - r0;
+    const g = glyph ?? (Math.abs(dc) >= 2.5 * Math.abs(dr) ? L_H : Math.abs(dr) >= 2.5 * Math.abs(dc) ? L_V : (dc > 0) === (dr > 0) ? L_D2 : L_D1);
+    const n = Math.max(Math.abs(dc), Math.abs(dr));
+    if (n === 0) {
+      put(c0, r0, g, color);
+      return;
+    }
+    for (let k = 0; k <= n; k++) {
+      put(Math.round(c0 + (dc * k) / n), Math.round(r0 + (dr * k) / n), g, color);
+    }
+  }
+  /** Axis-aligned rectangle outline with corner glyphs. */
+  function rectLines(x0: number, y0: number, x1: number, y1: number, color: number, inset = 0) {
+    let [c0, r0] = cellOf(x0, y0);
+    let [c1, r1] = cellOf(x1, y1);
+    c0 -= inset; r0 -= inset; c1 += inset; r1 += inset;
+    if (c1 <= c0 || r1 <= r0) return;
+    for (let c = c0 + 1; c < c1; c++) {
+      put(c, r0, L_H, color);
+      put(c, r1, L_H, color);
+    }
+    for (let r = r0 + 1; r < r1; r++) {
+      put(c0, r, L_V, color);
+      put(c1, r, L_V, color);
+    }
+    put(c0, r0, L_TL, color);
+    put(c1, r0, L_TR, color);
+    put(c0, r1, L_BL, color);
+    put(c1, r1, L_BR, color);
+  }
+  function fillRect(x0: number, y0: number, x1: number, y1: number, fn: (c: number, r: number) => void) {
+    const [c0, r0] = cellOf(x0, y0), [c1, r1] = cellOf(x1, y1);
+    for (let r = Math.max(0, r0); r <= Math.min(rows - 1, r1); r++) for (let c = Math.max(0, c0); c <= Math.min(cols - 1, c1); c++) fn(c, r);
+  }
+  function text(c: number, r: number, s: string, color: number) {
+    for (let k = 0; k < s.length; k++) put(c + k, r, s[k], color);
+  }
+
+  function paintArchitecture() {
+    const dw = depthWall(), L = hall.length;
+    // ceiling line and baseboard along the back wall
+    line(sx(0, dw), sy(hall.wallH, dw), sx(L, dw), sy(hall.wallH, dw), LINE);
+    line(sx(0, dw), sy(0, dw), sx(L, dw), sy(0, dw), BASEBOARD, "_");
+    // the hall ends: corner, and the side-wall edges running toward the viewer
+    const df = eyeY() - hall.depth;
+    for (const x of [0, L]) {
+      line(sx(x, dw), sy(0, dw), sx(x, dw), sy(hall.wallH, dw), LINE);
+      line(sx(x, dw), sy(hall.wallH, dw), sx(x, df), sy(hall.wallH, df), LINE);
+      line(sx(x, dw), sy(0, dw), sx(x, df), sy(0, df), BASEBOARD);
+      line(sx(x, df), sy(0, df), sx(x, df), sy(hall.wallH, df), LINE);
+    }
+  }
+
+  /* ---- floor pieces: a lit top face, a darker front face, soft outlines ---- */
+  function paintBox(e: Exhibit) {
+    const dFront = eyeY() - (e.y + e.d), dBack = eyeY() - e.y;
+    const isPlanter = e.kind === "planter";
+    const col = isPlanter ? PLANTER : PEDESTAL;
+    const topCol = isPlanter ? PLANTER_TOP : PEDESTAL;
+    const [pool] = floorLight(e.x + e.w / 2, e.y + e.d + 0.5);
+    const lit = 0.42 + pool * 0.8;
+    // front face
+    const fx0 = sx(e.x, dFront), fx1 = sx(e.x + e.w, dFront), fz0 = sy(0, dFront), fz1 = sy(e.z1, dFront);
+    fillRect(fx0, fz1, fx1, fz0, (c, r) => {
+      const lv = clamp(lit * (1 - 0.35 * ((r * cellH - fz1) / Math.max(1, fz0 - fz1))) + (hash(c, r + 11) - 0.5) * 0.1, 0, 1);
+      put(c, r, rampChar(BOX_RAMP, lv), scaleRgb(col, 0.4 + 0.6 * lv));
+    });
+    // top face: trapezoid between the front top edge and the back top edge
+    const bx0 = sx(e.x, dBack), bx1 = sx(e.x + e.w, dBack), bz1 = sy(e.z1, dBack);
+    const [, rTop] = cellOf(0, bz1), [, rBot] = cellOf(0, fz1);
+    for (let r = rTop; r < rBot; r++) {
+      const t = rBot === rTop ? 0 : (r - rTop) / (rBot - rTop);
+      const xa = bx0 + (fx0 - bx0) * t, xb = bx1 + (fx1 - bx1) * t;
+      const [ca] = cellOf(xa, 0), [cb] = cellOf(xb, 0);
+      for (let c = ca; c <= cb; c++) {
+        const lv = clamp(lit + 0.3 + (hash(c, r + 5) - 0.5) * 0.1, 0, 1);
+        put(c, r, rampChar(BOX_RAMP, lv), scaleRgb(topCol, 0.5 + 0.5 * lv));
+      }
+    }
+    const edge = scaleRgb(col, isPlanter ? 0.75 : 0.95);
+    rectLines(fx0, fz1, fx1, fz0, edge);
+    line(bx0, bz1, bx1, bz1, edge);
+    line(bx0, bz1, fx0, fz1, edge);
+    line(bx1, bz1, fx1, fz1, edge);
+    if (e.kind === "case") {
+      // glass: thin bright edges, open inside, one faint reflection streak
+      const gz = sy(e.z1 + CASE_GLASS_H, dFront), gzb = sy(e.z1 + CASE_GLASS_H, dBack);
+      rectLines(fx0, gz, fx1, fz1, GLASS);
+      line(bx0, gzb, bx1, gzb, GLASS);
+      line(bx0, gzb, fx0, gz, GLASS);
+      line(bx1, gzb, fx1, gz, GLASS);
+      line(bx0, gzb, bx0, bz1, scaleRgb(GLASS, 0.6));
+      line(bx1, gzb, bx1, bz1, scaleRgb(GLASS, 0.6));
+      const [c0, r0] = cellOf(fx0, gz), [c1, r1] = cellOf(fx1, fz1);
+      const h = r1 - r0, w = c1 - c0;
+      for (let k = 1; k < h - 1; k++) {
+        const c = c1 - 1 - Math.round((k / h) * Math.min(w - 2, h * 0.5));
+        if (c > c0) put(c, r0 + k, L_D1, scaleRgb(GLASS, 0.45));
+      }
+    }
+  }
+
+  /* ---- wall furniture: the portrait frame and plaque, the wings' plate, the doorway ---- */
+  function paintWallFurniture(e: Exhibit, near: boolean) {
+    const dw = depthWall();
+    const x0 = sx(e.x, dw), x1 = sx(e.x + e.w, dw), z0 = sy(e.z0, dw), z1 = sy(e.z1, dw);
+    if (e.id === "portrait") {
+      fillRect(x0, z1, x1, z0, clearCell);
+      rectLines(x0, z1, x1, z0, GOLD);
+      rectLines(x0, z1, x1, z0, scaleRgb(GOLD, 0.7), 1);
+      const [c0, r0] = cellOf(x0, z0);
+      const [c1] = cellOf(x1, z0);
+      const label = `${e.index}  ${e.title.toUpperCase()}`;
+      const cw = Math.max(label.length + 2, Math.round((c1 - c0) * 0.6));
+      const cc = Math.round((c0 + c1) / 2 - cw / 2);
+      for (let c = cc; c < cc + cw; c++) {
+        put(c, r0 + 2, L_H, BRASS);
+        put(c, r0 + 4, L_H, BRASS);
+        put(c, r0 + 3, " ", BRASS);
+      }
+      put(cc, r0 + 2, L_TL, BRASS); put(cc + cw - 1, r0 + 2, L_TR, BRASS);
+      put(cc, r0 + 4, L_BL, BRASS); put(cc + cw - 1, r0 + 4, L_BR, BRASS);
+      put(cc, r0 + 3, L_V, BRASS); put(cc + cw - 1, r0 + 3, L_V, BRASS);
+      text(Math.round((c0 + c1) / 2 - label.length / 2), r0 + 3, label, BRASS);
+    } else if (e.id === "wings") {
+      // mounting plate between the wings and a bracket up to the ceiling line
+      const cx = (x0 + x1) / 2;
+      const pw = 0.14 * ppm(dw);
+      fillRect(cx - pw, z1, cx + pw, z0, (c, r) => put(c, r, ":", PLATE));
+      line(cx, sy(hall.wallH, dw), cx, z1, scaleRgb(PLATE, 0.8), L_V);
+      line(cx - pw, z0, cx + pw, z0, PLATE, "_");
+    } else if (e.id === "blackhole") {
+      fillRect(x0, z1, x1, z0, clearCell);
+      rectLines(x0, z1, x1, z0, DOOR_FRAME, 1);
+      rectLines(x0, z1, x1, z0, scaleRgb(DOOR_FRAME, 0.6), 2);
+      // threshold on the floor just in front of the opening
+      const dt = eyeY() - 0.35;
+      line(sx(e.x - 0.15, dt), sy(0, dt), sx(e.x + e.w + 0.15, dt), sy(0, dt), DOOR_FRAME, L_DBL);
+      if (near) {
+        const s = "[E] enter";
+        const [cc, rr] = cellOf((x0 + x1) / 2, z1);
+        text(Math.round(cc - s.length / 2), rr - 3, s, GLOW);
+      }
+    }
+  }
+
+  /* ---- the exhibits themselves: each core renders into its own fine grid,
+          drawn crisply over the room at the projected rect of its surface ---- */
   interface Mounted {
     e: Exhibit;
     grid: GlyphGrid;
     cols: number;
     rows: number;
-    /** World corners of the display surface: bottom-left, bottom-right, top-right, top-left. */
-    surface: V3[];
+    /** World rect of the display surface: x range, z range, depth y. */
+    x0: number;
+    x1: number;
+    z0: number;
+    z1: number;
+    y: number;
+    /** Cells darker than this are transparent. */
+    dark: number;
+    rect: Rect;
     render(t: number, now: number, dt: number): void;
   }
   const mounted: Mounted[] = [];
@@ -418,286 +505,376 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
   let portrait: AsciiImageCore | null = null, portraitShown = false, lastRipple = 0;
   let hole: BlackHoleCore | null = null;
 
-  function surfaceOf(e: Exhibit): V3[] {
-    const z0 = e.z0 ?? 0;
-    if (e.kind === "case") {
-      const yc = e.y + e.h * 0.5;
-      return [[e.x + 0.15, yc, e.z + 0.05], [e.x + e.w - 0.15, yc, e.z + 0.05], [e.x + e.w - 0.15, yc, e.z + CASE_GLASS_H - 0.1], [e.x + 0.15, yc, e.z + CASE_GLASS_H - 0.1]];
-    }
-    if (e.kind === "planter") {
-      const yc = e.y + e.h * 0.45;
-      return [[e.x + 0.1, yc, e.z - 0.35], [e.x + e.w - 0.1, yc, e.z - 0.35], [e.x + e.w - 0.1, yc, e.z + PLANTER_GROWTH], [e.x + 0.1, yc, e.z + PLANTER_GROWTH]];
-    }
-    if (e.kind === "door") return [[e.x, 0.02, z0], [e.x + e.w, 0.02, z0], [e.x + e.w, 0.02, e.z], [e.x, 0.02, e.z]];
-    const [p0, p1] = panelEnds(e);
-    const sgn = e.wall === "west" ? 1 : -1;
-    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy) || 1;
-    const nx = (-dy / l) * 0.04 * sgn, ny = (dx / l) * 0.04 * sgn;
-    return [[p0[0] + nx, p0[1] + ny, z0], [p1[0] + nx, p1[1] + ny, z0], [p1[0] + nx, p1[1] + ny, e.z], [p0[0] + nx, p0[1] + ny, e.z]];
-  }
-
   function layoutExhibits(advance: number) {
     exCellW = window.innerWidth < 768 ? cfg.exhibitCellWidthMobile : cfg.exhibitCellWidth;
     const fs = exCellW / advance;
     exCellH = fs;
     exFont = `${fs.toFixed(2)}px ${family()}`;
-    // nominal pixels per metre where the visitor stands; grids are sized once and scaled when drawn
-    const ppm = F / Math.hypot(cfg.camBack, cfg.camUp - 1);
     mounted.length = 0;
     for (const e of map.exhibits) {
-      const surface = surfaceOf(e);
-      const wm = Math.hypot(surface[1][0] - surface[0][0], surface[1][1] - surface[0][1]);
-      const hm = surface[3][2] - surface[0][2];
-      const cols = Math.max(8, Math.round((wm * ppm) / exCellW));
-      const rows = Math.max(6, Math.round((hm * ppm) / exCellH));
-      const grid = makeGrid(cols, rows);
-      const m: Mounted = { e, grid, cols, rows, surface, render: () => {} };
+      let x0 = e.x, x1 = e.x + e.w, z0 = e.z0, z1 = e.z1, y = 0, dark = 0.06;
+      if (e.kind === "case") {
+        x0 = e.x + 0.05; x1 = e.x + e.w - 0.05; z0 = e.z1 + 0.04; z1 = e.z1 + CASE_GLASS_H - 0.08; y = e.y + e.d * 0.5;
+      } else if (e.kind === "planter") {
+        x0 = e.x + 0.1; x1 = e.x + e.w - 0.1; z0 = e.z1 - 0.25; z1 = e.z1 + PLANTER_GROWTH; y = e.y + e.d * 0.45;
+      } else if (e.kind === "wall") {
+        x0 = e.x + 0.04; x1 = e.x + e.w - 0.04; z0 = e.z0 + 0.04; z1 = e.z1 - 0.04; y = 0;
+      } else {
+        y = 0.02; dark = 0.02;
+      }
+      const k = ppm(eyeY() - y);
+      const c = Math.max(8, Math.round(((x1 - x0) * k) / exCellW));
+      const r = Math.max(6, Math.round(((z1 - z0) * k) / exCellH));
+      const g = makeGrid(c, r);
+      const m: Mounted = { e, grid: g, cols: c, rows: r, x0, x1, z0, z1, y, dark, rect: { x0: 0, y0: 0, x1: 0, y1: 0 }, render: () => {} };
+      const gw = c * exCellW, gh = r * exCellH;
       if (e.id === "hourglass") {
         hourglass ??= createHourglassCore({ particleCount: 90 });
-        hourglass.resize(cols, rows, exCellW, exCellH);
-        hourglass.setColors(0xfafafa, 0xff6a00, 0x0c0c0c);
-        m.render = (t, now, dt) => {
+        hourglass.resize(c, r, exCellW, exCellH);
+        hourglass.setColors(0xfafafa, 0xff6a00, BG);
+        m.render = (t, _now, dt) => {
           const reduced = reducedMotion.matches;
           if (!reduced) hourSpin += dt * 0.5;
-          hourglass!.render(grid, Date.now(), t, hourSpin, reduced);
+          hourglass!.render(g, Date.now(), t, hourSpin, reduced);
         };
       } else if (e.id === "meadow") {
-        meadow ??= createMeadowCore({ horizon: 0.3, starDensity: 0, bladesRange: [140, 260], flowersRange: [26, 40] });
-        meadow.resize(cols, rows, exCellW, exCellH, 0.62);
+        meadow ??= createMeadowCore({ horizon: 0.5, starDensity: 0, bladesRange: [150, 260], flowersRange: [24, 36] });
+        meadow.resize(c, r, exCellW, exCellH, 0.5);
         m.render = (t) => {
-          // flowers lean away from the visitor when they stand at the planter
           if (state.near === e) {
-            const u = clamp((state.x - e.x) / e.w, 0, 1);
-            meadow!.setRepel(u * cols * exCellW, 0, cols * exCellW * 0.2);
+            const u = clamp((state.x - x0) / (x1 - x0), 0, 1);
+            meadow!.setRepel(u * gw, gh, gw * 0.22);
           } else meadow!.setRepel(0, 0, 0);
-          meadow!.render(grid, t, reducedMotion.matches);
+          meadow!.render(g, t, reducedMotion.matches);
         };
       } else if (e.id === "wings") {
         wings ??= createWingsCore({ mounted: true, grain: 0.2 });
-        wings.resize(cols, rows, exCellW, exCellH);
+        wings.resize(c, r, exCellW, exCellH);
         wings.load().then(() => schedule()).catch(() => {});
-        m.render = (t) => wings!.render(grid, t, reducedMotion.matches);
+        m.render = (t) => wings!.render(g, t, reducedMotion.matches);
       } else if (e.id === "portrait") {
-        portrait ??= createAsciiImageCore(cfg.portraitSrc, { cellWidth: exCellW, zoom: 1.15 });
-        portrait.resize(cols, rows, exCellW, exCellH);
-        portrait.load().then(() => schedule()).catch(() => {});
+        portrait ??= createAsciiImageCore(cfg.portraitSrc, { cellWidth: exCellW, zoom: 1.1, twinkle: 0 });
+        portrait.resize(c, r, exCellW, exCellH);
+        portrait.load().then(() => schedule()).catch((err) => console.warn("museum: portrait failed to load", err));
         m.render = (_t, now) => {
-          if (!portraitShown) {
-            if (state.near !== e) {
-              grid.ch.fill(0);
-              return;
-            }
+          if (!portraitShown && state.near === e) {
             portraitShown = true;
             if (!reducedMotion.matches) portrait!.startIntro(now);
           }
-          // standing close: a ripple of scrambled characters that settles back
-          if (state.near === e && !state.moving && !reducedMotion.matches && now - lastRipple > 900) {
+          if (portraitShown && state.near === e && !state.moving && !reducedMotion.matches && now - lastRipple > 900) {
             lastRipple = now;
-            portrait!.ripple(cols * exCellW * (0.3 + 0.4 * Math.random()), rows * exCellH * (0.3 + 0.4 * Math.random()), cols * exCellW * 0.22, now);
+            portrait!.ripple(gw * (0.3 + 0.4 * Math.random()), gh * (0.3 + 0.4 * Math.random()), gw * 0.22, now);
           }
-          portrait!.render(grid, now);
+          portrait!.render(g, now);
+          if (!portraitShown) {
+            // hung but unlit until the visitor first walks up
+            const n = c * r;
+            for (let i = 0; i < n; i++) if (g.ch[i]) g.fg[i] = scaleRgb(g.fg[i], 0.3);
+          }
         };
       } else if (e.id === "blackhole") {
-        hole ??= createBlackHoleCore({ holeSize: 0.22, starDensity: 0.035, parallax: 0, flicker: 0.4 });
-        hole.resize(cols, rows, exCellW, exCellH, false);
-        m.render = (t) => hole!.render(grid, reducedMotion.matches ? 1.5 : t, 0, 0);
+        hole ??= createBlackHoleCore({ holeSize: 0.2, starDensity: 0.03, parallax: 0, flicker: 0.4 });
+        hole.resize(c, r, exCellW, exCellH, false);
+        m.render = (t) => hole!.render(g, reducedMotion.matches ? 1.5 : t, 0, 0);
       }
       mounted.push(m);
     }
   }
 
-  const corner = new Float64Array(8);
-  /** Draw every on-screen exhibit over the room. */
-  function drawExhibits(t: number, now: number, dt: number) {
+  /** Projected screen rect of a mounted surface. */
+  function surfaceRect(m: Mounted): Rect {
+    const d = eyeY() - m.y;
+    return { x0: sx(m.x0, d), y0: sy(m.z1, d), x1: sx(m.x1, d), y1: sy(m.z0, d) };
+  }
+
+  function drawExhibit(m: Mounted, t: number, now: number, dt: number) {
     const c = ctx!;
-    for (const m of mounted) {
-      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, ok = true;
-      for (let k = 0; k < 4; k++) {
-        if (!project(m.surface[k])) {
-          ok = false;
-          break;
-        }
-        corner[k * 2] = P[0];
-        corner[k * 2 + 1] = P[1];
-        if (P[0] < x0) x0 = P[0];
-        if (P[0] > x1) x1 = P[0];
-        if (P[1] < y0) y0 = P[1];
-        if (P[1] > y1) y1 = P[1];
-      }
-      if (!ok || x1 < 0 || y1 < 0 || x0 > W || y0 > Hh) continue;
-      m.render(t, now, dt);
-      const gw = m.cols * exCellW, gh = m.rows * exCellH;
-      const sx = (x1 - x0) / gw, sy = (y1 - y0) / gh;
-      c.setTransform(dpr * sx, 0, 0, dpr * sy, x0 * dpr, y0 * dpr);
-      c.fillStyle = "#0c0c0c";
-      c.fillRect(0, 0, gw, gh);
-      drawGrid(c, m.grid, { cellW: exCellW, cellH: exCellH, font: exFont, gap: 4, quant: 3 });
+    const r = m.rect;
+    if (r.x1 < 0 || r.x0 > W || r.y1 < 0 || r.y0 > Hh) return;
+    m.render(t, now, dt);
+    // near-black cells are transparent so the wall shows through
+    const g = m.grid, n = m.cols * m.rows, lim = m.dark * 255 * 3;
+    for (let i = 0; i < n; i++) {
+      if (!g.ch[i]) continue;
+      const f = g.fg[i];
+      if (((f >> 16) & 255) + ((f >> 8) & 255) + (f & 255) < lim) g.ch[i] = 0;
     }
+    const gw = m.cols * exCellW, gh = m.rows * exCellH;
+    const sxk = (r.x1 - r.x0) / gw, syk = (r.y1 - r.y0) / gh;
+    c.setTransform(dpr * sxk, 0, 0, dpr * syk, r.x0 * dpr, r.y0 * dpr);
+    drawGrid(c, g, { cellW: exCellW, cellH: exCellH, font: exFont, gap: 4, quant: 3 });
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  /* ---- paint ---- */
-  const staticQuads: Quad[] = [];
-  function buildAll() {
-    quads.length = 0;
-    buildStatic();
-    staticQuads.length = 0;
-    staticQuads.push(...quads);
-  }
+  /* ---- the visitor: shapes drawn to a small canvas, read back as luminance,
+          Sobel edges + its own ramp, blitted with a one-cell dark halo ---- */
+  const K = 3;
+  const sprite = document.createElement("canvas");
+  const sctx = sprite.getContext("2d", { willReadFrequently: true })!;
+  let pgrid = makeGrid(1, 1);
+  let plum = new Float32Array(1);
+  const SPR_W = 1.4, SPR_H = 2.25; // metres covered by the sprite box
+  const occluders: Rect[] = [];
 
-  function paint(t: number) {
-    const o = octx!;
-    o.setTransform(K / cellW, 0, 0, K / cellH, 0, 0);
-    o.fillStyle = "#000";
-    o.fillRect(0, 0, W, Hh);
-    // floor and walls were built once; exhibits and visitor are depth-sorted by distance to the eye
-    quads.length = 0;
-    buildVisitor(t);
-    const dyn = quads.slice();
-    const list: { q: Quad; d: number }[] = [];
-    for (const q of staticQuads) list.push({ q, d: depth(q) });
-    for (const q of dyn) list.push({ q, d: depth(q) });
-    list.sort((a, b) => b.d - a.d);
-    rects.clear();
-    for (const { q } of list) drawQuad(o, q);
-  }
-
-  function depth(q: Quad) {
-    let d = 0;
-    for (const p of q.pts) d += (p[0] - eye[0]) ** 2 + (p[1] - eye[1]) ** 2 + (p[2] - eye[2]) ** 2;
-    return d / q.pts.length;
-  }
-
-  function drawQuad(o: CanvasRenderingContext2D, q: Quad) {
-    const [a, b, c] = q.pts;
-    // flat shading from the face normal; two-sided
-    const n = norm(cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]));
-    const k = q.emissive ?? 0;
-    const diff = Math.abs(dot(n, light));
-    const shadeK = k >= 1 ? 1 : (0.45 + 0.65 * diff) * (1 - k) + k;
-    o.fillStyle = `#${shade(q.color, Math.min(1.3, shadeK)).toString(16).padStart(6, "0")}`;
-    o.beginPath();
-    let first = true;
-    let r: Rect | undefined;
-    if (q.owner) {
-      r = rects.get(q.owner);
-      if (!r) rects.set(q.owner, (r = { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 }));
-    }
-    for (const p of q.pts) {
-      if (!project(p)) return;
-      if (first) o.moveTo(P[0], P[1]);
-      else o.lineTo(P[0], P[1]);
-      first = false;
-      if (r) {
-        if (P[0] < r.x0) r.x0 = P[0];
-        if (P[0] > r.x1) r.x1 = P[0];
-        if (P[1] < r.y0) r.y0 = P[1];
-        if (P[1] > r.y1) r.y1 = P[1];
+  function drawFigure(c2: CanvasRenderingContext2D, w: number, h: number, k: number) {
+    // k = px per metre; origin bottom-centre is the visitor's feet
+    const ox = w / 2, oy = h - 0.12 * k;
+    const X = (m: number) => ox + m * k, Z = (m: number) => oy - m * k;
+    const f = state.facing;
+    const side = f === "e" ? 1 : f === "w" ? -1 : 0;
+    const ph = walkPhase * Math.PI;
+    const stride = state.moving ? Math.sin(ph) : 0;
+    const bob = state.moving ? Math.abs(Math.sin(ph)) * 0.04 : 0;
+    const breathe = 0.012 * Math.sin((performance.now() / 1000) * 2.1);
+    const coat = f === "n" ? "#7c7398" : "#9088b0";
+    const coatDark = "#5a5374";
+    const hat = f === "n" ? "#6a6388" : "#7d7599";
+    const skin = "#e4d2b4";
+    c2.clearRect(0, 0, w, h);
+    // feet: alternate forward/back (side view) or apart/lift (front view)
+    c2.fillStyle = "#3a3548";
+    if (side) {
+      for (const s of [-1, 1]) {
+        const fx = X(side * s * 0.16 * stride), fz = Z(0.02 + (s * stride > 0 ? 0.08 * Math.abs(stride) : 0));
+        c2.beginPath();
+        c2.ellipse(fx + side * 0.06 * k, fz, 0.17 * k, 0.07 * k, 0, 0, Math.PI * 2);
+        c2.fill();
+      }
+    } else {
+      for (const s of [-1, 1]) {
+        const lift = s * stride > 0 ? 0.1 * Math.abs(stride) : 0;
+        c2.beginPath();
+        c2.ellipse(X(s * 0.15), Z(0.03 + lift), 0.12 * k, 0.06 * k, 0, 0, Math.PI * 2);
+        c2.fill();
       }
     }
-    o.closePath();
-    o.fill();
-  }
-
-  function exhibitAt(px: number, py: number) {
-    let best: Exhibit | null = null, area = Infinity;
-    for (const [e, r] of rects) {
-      if (px < r.x0 - 6 || px > r.x1 + 6 || py < r.y0 - 6 || py > r.y1 + 6) continue;
-      const a = (r.x1 - r.x0) * (r.y1 - r.y0);
-      if (a < area) {
-        area = a;
-        best = e;
-      }
+    // coat: long, hem wider than the shoulders, lit from the upper left
+    const hem = side ? 0.34 : 0.48, sh = side ? 0.22 : 0.3, hz = 0.2 + bob, sz = 1.5 + bob + breathe;
+    const grad = c2.createLinearGradient(X(-hem), 0, X(hem), 0);
+    grad.addColorStop(0, f === "n" ? coat : "#aaa2c6");
+    grad.addColorStop(0.55, coat);
+    grad.addColorStop(1, coatDark);
+    c2.fillStyle = grad;
+    c2.beginPath();
+    const sway = state.moving ? 0.03 * stride : 0;
+    c2.moveTo(X(-hem + sway), Z(hz));
+    c2.lineTo(X(hem + sway), Z(hz));
+    c2.lineTo(X(sh), Z(sz));
+    c2.quadraticCurveTo(X(0), Z(sz + 0.12), X(-sh), Z(sz));
+    c2.closePath();
+    c2.fill();
+    // lapel / opening seam when facing the viewer; a back seam when facing away
+    if (!side) {
+      c2.strokeStyle = f === "s" ? "#4a4460" : "#6a6388";
+      c2.lineWidth = Math.max(1, 0.03 * k);
+      c2.beginPath();
+      c2.moveTo(X(0), Z(sz - 0.05));
+      c2.lineTo(X(0.02 * stride), Z(hz + 0.1));
+      c2.stroke();
+    } else {
+      // the leading arm
+      c2.fillStyle = coatDark;
+      c2.beginPath();
+      c2.ellipse(X(side * 0.16), Z(1.05 + bob), 0.07 * k, 0.32 * k, side * 0.15, 0, Math.PI * 2);
+      c2.fill();
     }
-    return best;
+    // head and face under the brim
+    const hz0 = 1.62 + bob + breathe;
+    c2.fillStyle = f === "n" ? "#3a3548" : skin;
+    c2.beginPath();
+    c2.ellipse(X(side * 0.05), Z(hz0), 0.13 * k, 0.14 * k, 0, 0, Math.PI * 2);
+    c2.fill();
+    if (f === "s") {
+      c2.fillStyle = "#3a3548";
+      c2.fillRect(X(-0.07), Z(hz0 + 0.03), 0.04 * k, 0.03 * k);
+      c2.fillRect(X(0.03), Z(hz0 + 0.03), 0.04 * k, 0.03 * k);
+    }
+    // hat: brim wider than the shoulders, crown on top
+    const bz = 1.74 + bob + breathe;
+    c2.fillStyle = hat;
+    c2.beginPath();
+    c2.ellipse(X(side * 0.04), Z(bz), (side ? 0.5 : 0.56) * k, 0.085 * k, side * 0.06, 0, Math.PI * 2);
+    c2.fill();
+    c2.fillStyle = "#8e86aa";
+    c2.beginPath();
+    c2.ellipse(X(side * 0.04), Z(bz - 0.02), (side ? 0.5 : 0.56) * k, 0.045 * k, side * 0.06, Math.PI, Math.PI * 2);
+    c2.fill();
+    c2.fillStyle = hat;
+    const cw = 0.24, chh = 0.3;
+    c2.beginPath();
+    c2.moveTo(X(-cw + side * 0.04), Z(bz));
+    c2.lineTo(X(cw + side * 0.04), Z(bz));
+    c2.lineTo(X(cw * 0.85 + side * 0.06), Z(bz + chh));
+    c2.quadraticCurveTo(X(side * 0.04), Z(bz + chh + 0.06), X(-cw * 0.85 + side * 0.02), Z(bz + chh));
+    c2.closePath();
+    c2.fill();
+    // hat band
+    c2.fillStyle = "#4a4460";
+    c2.fillRect(X(-cw * 0.95 + side * 0.04), Z(bz + 0.1), cw * 1.9 * k, 0.04 * k);
   }
 
-  /** Cast a ray through a canvas point onto the floor plane z = 0. */
-  function floorAt(px: number, py: number) {
-    const sx = px - W / 2, sy = Hh / 2 - py;
-    const d: V3 = [fwd[0] * F + right[0] * sx + up[0] * sy, fwd[1] * F + right[1] * sx + up[1] * sy, fwd[2] * F + right[2] * sx + up[2] * sy];
-    if (d[2] >= -1e-6) return null;
-    const t = -eye[2] / d[2];
-    return { x: eye[0] + d[0] * t, y: eye[1] + d[1] * t };
-  }
-
-  /* ---- ASCII pass ---- */
-  function convert() {
-    const d = octx!.getImageData(0, 0, off.width, off.height).data;
-    const ow = off.width;
-    const n = cols * rows;
-    const inv = 1 / (K * K);
-    const avgR = new Float32Array(n), avgG = new Float32Array(n), avgB = new Float32Array(n);
-    for (let j = 0; j < rows; j++) {
-      for (let i = 0; i < cols; i++) {
-        let r = 0, g = 0, b = 0;
-        for (let dy = 0; dy < K; dy++) {
-          const row = (j * K + dy) * ow;
-          for (let dx = 0; dx < K; dx++) {
-            const p = (row + i * K + dx) * 4;
-            r += d[p];
-            g += d[p + 1];
-            b += d[p + 2];
+  function drawVisitor() {
+    const c = ctx!;
+    const d = eyeY() - state.y, k = ppm(d);
+    const pc = Math.ceil((SPR_W * k) / cellW), pr = Math.ceil((SPR_H * k) / cellH);
+    const w = pc * cellW, h = pr * cellH;
+    const pw = pc * K, ph = pr * K;
+    if (sprite.width !== pw || sprite.height !== ph) {
+      sprite.width = pw;
+      sprite.height = ph;
+      pgrid = makeGrid(pc, pr);
+      plum = new Float32Array(pc * pr);
+    }
+    sctx.setTransform(K / cellW, 0, 0, K / cellH, 0, 0);
+    drawFigure(sctx, w, h, k);
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    const data = sctx.getImageData(0, 0, pw, ph).data;
+    const avg = new Float32Array(pc * pr * 3);
+    for (let r = 0; r < pr; r++) {
+      for (let cc = 0; cc < pc; cc++) {
+        let R = 0, G = 0, B = 0, A = 0;
+        for (let j = 0; j < K; j++) {
+          let p = ((r * K + j) * pw + cc * K) * 4;
+          for (let i = 0; i < K; i++, p += 4) {
+            const a = data[p + 3] / 255;
+            R += data[p] * a;
+            G += data[p + 1] * a;
+            B += data[p + 2] * a;
+            A += a;
           }
         }
-        const idx = j * cols + i;
-        avgR[idx] = r * inv;
-        avgG[idx] = g * inv;
-        avgB[idx] = b * inv;
-        lum[idx] = (0.299 * r + 0.587 * g + 0.114 * b) * inv / 255;
+        const i = r * pc + cc;
+        const n = K * K;
+        avg[i * 3] = R / n;
+        avg[i * 3 + 1] = G / n;
+        avg[i * 3 + 2] = B / n;
+        plum[i] = ((A / n) * (0.2126 * R + 0.7152 * G + 0.0722 * B)) / Math.max(1, A) / 255;
       }
     }
-    const L = (x: number, y: number) => lum[clamp(y, 0, rows - 1) * cols + clamp(x, 0, cols - 1)];
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        const i = y * cols + x;
-        const level = lum[i];
-        if (level < cfg.darkThreshold) {
-          grid.ch[i] = 0;
+    const L = (cc: number, r: number) => plum[clamp(r, 0, pr - 1) * pc + clamp(cc, 0, pc - 1)];
+    for (let r = 0; r < pr; r++) {
+      for (let cc = 0; cc < pc; cc++) {
+        const i = r * pc + cc;
+        const l = plum[i];
+        if (l < 0.05) {
+          pgrid.ch[i] = 0;
           continue;
         }
-        const gx = -L(x - 1, y - 1) - 2 * L(x - 1, y) - L(x - 1, y + 1) + L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1);
-        const gy = -L(x - 1, y - 1) - 2 * L(x, y - 1) - L(x + 1, y - 1) + L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1);
+        const gx = -L(cc - 1, r - 1) - 2 * L(cc - 1, r) - L(cc - 1, r + 1) + L(cc + 1, r - 1) + 2 * L(cc + 1, r) + L(cc + 1, r + 1);
+        const gy = -L(cc - 1, r - 1) - 2 * L(cc, r - 1) - L(cc + 1, r - 1) + L(cc - 1, r + 1) + 2 * L(cc, r + 1) + L(cc + 1, r + 1);
         const mag = Math.hypot(gx, gy) / 4;
-        const isEdge = mag > cfg.edgeThreshold;
-        grid.ch[i] = (isEdge ? edgeChar(gx, gy) : rampChar(cfg.ramp, Math.min(1, level * 1.7))).charCodeAt(0);
-        const k = isEdge ? 1.7 : 1.4;
-        grid.fg[i] = rgb(avgR[i] * k, avgG[i] * k, avgB[i] * k);
+        const g = mag > 0.28 ? edgeChar(gx, gy) : rampChar(PLAYER_RAMP, Math.min(1, l * 1.6));
+        pgrid.ch[i] = g.charCodeAt(0);
+        const boost = mag > 0.28 ? 1.5 : 1.3;
+        pgrid.fg[i] =
+          (Math.min(255, Math.round(avg[i * 3] * boost)) << 16) |
+          (Math.min(255, Math.round(avg[i * 3 + 1] * boost)) << 8) |
+          Math.min(255, Math.round(avg[i * 3 + 2] * boost));
       }
     }
+    // position: feet at the visitor's floor point, sprite centred on x
+    const x0 = sx(state.x, d) - w / 2, y0 = sy(0, d) - h + 0.12 * k;
+    const c0 = Math.round(x0 / cellW), r0 = Math.round(y0 / cellH);
+    // clip against pedestals the visitor stands behind
+    const clip = occluders;
+    const hidden = (cc: number, r: number) => {
+      const px = (c0 + cc + 0.5) * cellW, py = (r0 + r + 0.5) * cellH;
+      for (const o of clip) if (px >= o.x0 && px <= o.x1 && py >= o.y0 && py <= o.y1) return true;
+      return false;
+    };
+    for (let r = 0; r < pr; r++) {
+      for (let cc = 0; cc < pc; cc++) {
+        const i = r * pc + cc;
+        if (pgrid.ch[i] && hidden(cc, r)) pgrid.ch[i] = 0;
+      }
+    }
+    // a one-cell dark halo so the figure separates from whatever is behind it
+    c.fillStyle = "#0c0c0c";
+    for (let r = -1; r <= pr; r++) {
+      for (let cc = -1; cc <= pc; cc++) {
+        let on = false;
+        for (let dr = -1; dr <= 1 && !on; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            const rr = r + dr, c2 = cc + dc;
+            if (rr < 0 || c2 < 0 || rr >= pr || c2 >= pc) continue;
+            if (pgrid.ch[rr * pc + c2]) {
+              on = true;
+              break;
+            }
+          }
+        }
+        if (on) c.fillRect((c0 + cc) * cellW, (r0 + r) * cellH, cellW + 0.5, cellH + 0.5);
+      }
+    }
+    drawGrid(c, pgrid, { cellW, cellH, font, x: c0 * cellW, y: r0 * cellH, gap: 3, quant: 2 });
   }
 
-  function draw() {
+  /* ---- frame ---- */
+  function vignette() {
     const c = ctx!;
+    const g = c.createRadialGradient(W / 2, Hh * 0.45, Math.min(W, Hh) * 0.5, W / 2, Hh * 0.45, Math.max(W, Hh) * 0.72);
+    g.addColorStop(0, "rgba(12,12,12,0)");
+    g.addColorStop(1, "rgba(12,12,12,0.6)");
+    c.fillStyle = g;
+    c.fillRect(0, 0, W, Hh);
+  }
+
+  function render(t: number, now: number, dt: number) {
+    const c = ctx!;
+    setCamera(dt);
+    paintWorld();
+    paintArchitecture();
+    const nearE = state.near;
+    for (const e of map.exhibits) if (e.kind === "wall" || e.kind === "door") paintWallFurniture(e, nearE === e);
+    occluders.length = 0;
+    for (const e of map.exhibits) {
+      if (e.kind !== "case" && e.kind !== "planter") continue;
+      paintBox(e);
+      if (e.y + e.d > state.y) {
+        const dFront = eyeY() - (e.y + e.d);
+        occluders.push({ x0: sx(e.x, dFront), y0: sy(e.z1, dFront), x1: sx(e.x + e.w, dFront), y1: sy(0, dFront) });
+      }
+    }
+    for (const m of mounted) m.rect = surfaceRect(m);
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, W, Hh);
+    c.fillStyle = "#0c0c0c";
+    c.fillRect(0, 0, W, Hh);
     drawGrid(c, grid, { cellW, cellH, font, gap: 3, quant: 3 });
+    // wall pieces, then floor pieces and the visitor in depth order
+    for (const m of mounted) if (m.e.kind === "wall" || m.e.kind === "door") drawExhibit(m, t, now, dt);
+    const front = mounted.filter((m) => m.e.kind === "case" || m.e.kind === "planter").sort((a, b) => a.y - b.y);
+    let visitorDrawn = false;
+    for (const m of front) {
+      if (!visitorDrawn && state.y < m.y) {
+        drawVisitor();
+        visitorDrawn = true;
+      }
+      drawExhibit(m, t, now, dt);
+    }
+    if (!visitorDrawn) drawVisitor();
+    vignette();
   }
 
   /* ---- simulation ---- */
   function collides(x: number, y: number) {
     const r = cfg.playerRadius;
-    const { w, h } = map.room;
-    if (x < r + 0.05 || x > w - r - 0.05 || y < r + 0.25 || y > h - r) return true;
+    if (x < 0.4 || x > hall.length - 0.4 || y < map.band.yMin || y > map.band.yMax) return true;
     for (const e of map.exhibits) {
       const f = footprint(e);
       if (!f) continue;
-      if (x > f.x0 - r && x < f.x1 + r && y > f.y0 - r && y < f.y1 + r) return true;
+      if (x + r > f.x0 && x - r < f.x1 && y + r > f.y0 && y - r < f.y1) return true;
     }
     return false;
   }
 
   function nearest(): Exhibit | null {
-    let best: Exhibit | null = null, bd = 2.4;
+    let best: Exhibit | null = null, bd = 1.7;
     for (const e of map.exhibits) {
-      let d: number;
-      const f = footprint(e);
-      if (f) {
-        const cx = clamp(state.x, f.x0, f.x1), cy = clamp(state.y, f.y0, f.y1);
-        d = Math.hypot(state.x - cx, state.y - cy);
-      } else d = Math.hypot(state.y, state.x - clamp(state.x, e.x, e.x + e.w));
-      if (d < bd) {
-        bd = d;
+      const d = Math.abs(state.x - clamp(state.x, e.x, e.x + e.w));
+      const dy = e.kind === "case" || e.kind === "planter" ? Math.max(0, state.y - (e.y + e.d) - 1.4) : Math.max(0, state.y - 2.9);
+      const dd = Math.hypot(d, dy);
+      if (dd < bd) {
+        bd = dd;
         best = e;
       }
     }
@@ -729,16 +906,14 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     vx += ix * cfg.accel * dt;
     vy += iy * cfg.accel * dt;
     const fr = Math.exp(-cfg.friction * dt);
-    if (il === 0) {
-      vx *= fr;
-      vy *= fr;
-    }
+    vx *= fr;
+    vy *= fr;
     const sp = Math.hypot(vx, vy);
     if (sp > cfg.maxSpeed) {
       vx *= cfg.maxSpeed / sp;
       vy *= cfg.maxSpeed / sp;
     }
-    // move one axis at a time so sliding along walls works
+    const before = { x: state.x, y: state.y, f: state.facing, m: state.moving, n: state.near };
     let nx = state.x + vx * dt;
     if (collides(nx, state.y)) {
       nx = state.x;
@@ -752,43 +927,18 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     state.x = nx;
     state.y = ny;
     const moving = Math.hypot(vx, vy) > 0.25;
+    state.moving = moving;
     if (moving) {
-      if (Math.abs(vx) > Math.abs(vy)) state.facing = vx > 0 ? "e" : "w";
+      if (Math.abs(vx) >= Math.abs(vy)) state.facing = vx > 0 ? "e" : "w";
       else state.facing = vy > 0 ? "s" : "n";
       walkPhase = (walkPhase + dt * 3.4) % 2;
-    } else walkPhase = 0;
-    state.moving = moving;
-    const near = nearest();
-    const changed = near !== state.near;
-    state.near = near;
-    // camera
-    if (reducedMotion.matches || !camInit) {
-      cam.x = state.x;
-      cam.y = state.y;
-      camInit = true;
-    } else {
-      const k = 1 - Math.exp(-cfg.cameraEase * dt);
-      cam.x += (state.x - cam.x) * k;
-      cam.y += (state.y - cam.y) * k;
-    }
-    // keep the room in frame near the edges
-    cam.x = clamp(cam.x, 7.5, map.room.w - 7.5);
-    cam.y = clamp(cam.y, 6, map.room.h - 3);
-    return changed || moving;
+    } else if (goal && Math.hypot(goal.x - state.x, goal.y - state.y) < 0.2) goal = null;
+    state.near = nearest();
+    return before.x !== state.x || before.y !== state.y || before.f !== state.facing || before.m !== state.moving || before.n !== state.near;
   }
 
-  /* ---- loop ---- */
   function running() {
     return !disposed && intersecting && !document.hidden;
-  }
-
-  function render(t: number, now: number, dt: number) {
-    setCamera();
-    buildAll();
-    paint(t);
-    convert();
-    draw();
-    drawExhibits(t, now, dt);
   }
 
   function frame(now: number) {
@@ -800,8 +950,11 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     }
     const dt = lastNow ? Math.min(0.05, (now - lastNow) / 1000) : 0;
     lastNow = now;
+    const t0 = performance.now();
     const changed = step(dt);
     render((now - start) / 1000, now, dt);
+    const ms = performance.now() - t0;
+    frameAvg = frameAvg ? frameAvg * 0.9 + ms * 0.1 : ms;
     if (changed) cfg.onState?.(state);
     raf = requestAnimationFrame(frame);
   }
@@ -816,6 +969,38 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
   function stop() {
     if (raf) cancelAnimationFrame(raf);
     raf = 0;
+  }
+
+  /* ---- hit testing ---- */
+  function exhibitAt(px: number, py: number): Exhibit | null {
+    let best: Exhibit | null = null, area = Infinity;
+    for (const m of mounted) {
+      const r = m.rect;
+      const y0 = r.y0;
+      let { x0, x1, y1 } = r;
+      const e = m.e;
+      if (e.kind === "case" || e.kind === "planter") {
+        const dFront = eyeY() - (e.y + e.d);
+        x0 = Math.min(x0, sx(e.x, dFront));
+        x1 = Math.max(x1, sx(e.x + e.w, dFront));
+        y1 = Math.max(y1, sy(0, dFront));
+      }
+      if (px < x0 - 6 || px > x1 + 6 || py < y0 - 6 || py > y1 + 6) continue;
+      const a = (x1 - x0) * (y1 - y0);
+      if (a < area) {
+        area = a;
+        best = e;
+      }
+    }
+    return best;
+  }
+  function floorAt(px: number, py: number): { x: number; y: number } | null {
+    const nz = (yh - py) / F;
+    if (nz >= 0) return null;
+    const d = -cfg.camH / nz;
+    if (d > depthWall()) return null;
+    const x = cam.x + ((px - W / 2) / F) * d, y = eyeY() - d;
+    return { x: clamp(x, 0.4, hall.length - 0.4), y: clamp(y, map.band.yMin, map.band.yMax) };
   }
 
   /* ---- input ---- */
@@ -887,10 +1072,11 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
       if (x || y) goal = null;
     },
     walkTo(x, y) {
-      goal = { x: clamp(x, 0.5, map.room.w - 0.5), y: clamp(y, 0.8, map.room.h - 0.5) };
+      goal = { x: clamp(x, 0.4, hall.length - 0.4), y: clamp(y, map.band.yMin, map.band.yMax) };
     },
     exhibitAt,
     floorAt,
+    frameMs: () => frameAvg,
     state,
   };
 }
