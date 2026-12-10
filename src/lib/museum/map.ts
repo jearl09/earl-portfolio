@@ -10,7 +10,7 @@ export type ExhibitKind = "case" | "planter" | "wall" | "door";
 export type WallSide = "north" | "west" | "east";
 
 export interface Exhibit {
-  id: string;
+  id: Experiment["id"];
   /** Number and title as they appear on the Play page. */
   index: string;
   title: string;
@@ -35,18 +35,19 @@ export interface MuseumMap {
   exhibits: Exhibit[];
 }
 
-const GH = "https://github.com/jearl09/earl-portfolio/blob/main/src/lib";
+import { experimentById, type Experiment } from "@/data/experiments";
+
+const copy = (id: Experiment["id"], blurb: string) => {
+  const e = experimentById(id);
+  return { id, index: e.index, title: e.title, sourceUrl: e.sourceUrl, blurb };
+};
 
 export const MUSEUM_MAP: MuseumMap = {
   room: { w: 22, h: 18, wallH: 3.6 },
   spawn: { x: 11, y: 16.2 },
   exhibits: [
     {
-      id: "blackhole",
-      index: "01",
-      title: "Gargantua, in text",
-      blurb: "Shadow, photon ring, Doppler-beamed disk, lensed far side.",
-      sourceUrl: `${GH}/blackhole.ts`,
+      ...copy("blackhole", "Shadow, photon ring, Doppler-beamed disk, lensed far side."),
       kind: "door",
       wall: "north",
       x: 9.2,
@@ -57,11 +58,7 @@ export const MUSEUM_MAP: MuseumMap = {
       z0: 0,
     },
     {
-      id: "hourglass",
-      index: "02",
-      title: "Hourglass",
-      blurb: "Raymarched signed distance fields; the top bulb holds what is left of the hour.",
-      sourceUrl: `${GH}/hourglass.ts`,
+      ...copy("hourglass", "Raymarched signed distance fields; the top bulb holds what is left of the hour."),
       kind: "case",
       x: 6.2,
       y: 7.2,
@@ -70,11 +67,7 @@ export const MUSEUM_MAP: MuseumMap = {
       z: 1.1,
     },
     {
-      id: "meadow",
-      index: "03",
-      title: "Meadow",
-      blurb: "Seven species rasterised into characters every frame, moving in the wind.",
-      sourceUrl: `${GH}/meadow.ts`,
+      ...copy("meadow", "Seven species rasterised into characters every frame, moving in the wind."),
       kind: "planter",
       x: 12.0,
       y: 7.4,
@@ -83,11 +76,7 @@ export const MUSEUM_MAP: MuseumMap = {
       z: 0.7,
     },
     {
-      id: "wings",
-      index: "04",
-      title: "Wings",
-      blurb: "A photograph warped over a three-bone rig and redrawn as text.",
-      sourceUrl: `${GH}/wings.ts`,
+      ...copy("wings", "A photograph warped over a three-bone rig and redrawn as text."),
       kind: "wall",
       wall: "east",
       x: 22,
@@ -98,11 +87,7 @@ export const MUSEUM_MAP: MuseumMap = {
       z0: 0.9,
     },
     {
-      id: "portrait",
-      index: "05",
-      title: "Portrait",
-      blurb: "Each cell averages the photo under it; a Sobel pass keeps the outlines.",
-      sourceUrl: `${GH}/asciiImage.ts`,
+      ...copy("portrait", "Each cell averages the photo under it; a Sobel pass keeps the outlines."),
       kind: "wall",
       wall: "west",
       x: 0,

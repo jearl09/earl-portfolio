@@ -76,11 +76,16 @@ export interface MuseumHandle {
   setAxis(x: number, y: number): void;
   /** Walk to a point (metres); cleared by any key or axis input. */
   walkTo(x: number, y: number): void;
+  /** The exhibit drawn under a canvas point (CSS px), if any. */
+  exhibitAt(px: number, py: number): Exhibit | null;
+  /** Floor point under a canvas point (CSS px), or null above the horizon. */
+  floorAt(px: number, py: number): { x: number; y: number } | null;
   readonly state: MuseumState;
 }
 
 type V3 = [number, number, number];
-type Quad = { pts: V3[]; color: number; emissive?: number };
+type Quad = { pts: V3[]; color: number; emissive?: number; owner?: Exhibit };
+type Rect = { x0: number; y0: number; x1: number; y1: number };
 
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 
@@ -122,7 +127,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
   const ctx = canvas.getContext("2d", { alpha: true });
   const off = document.createElement("canvas");
   const octx = off.getContext("2d", { willReadFrequently: true });
-  const noop: MuseumHandle = { dispose() {}, setFocused() {}, setAxis() {}, walkTo() {}, state: { x: 0, y: 0, facing: "n", moving: false, near: null } };
+  const noop: MuseumHandle = { dispose() {}, setFocused() {}, setAxis() {}, walkTo() {}, exhibitAt: () => null, floorAt: () => null, state: { x: 0, y: 0, facing: "n", moving: false, near: null } };
   if (!ctx || !octx) return noop;
 
   const parent = canvas.parentElement ?? canvas;
@@ -194,8 +199,8 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     eye[1] = ty + cfg.camBack;
     eye[2] = cfg.camUp;
     fwd = norm([0, ty - eye[1], 0.9 - eye[2]]);
-    right = norm(cross(fwd, [0, 0, 1]));
-    up = cross(right, fwd);
+    right = norm(cross([0, 0, 1], fwd)); // +x on screen-right
+    up = cross(fwd, right);
   }
 
   const P = new Float64Array(3);
@@ -214,9 +219,12 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
 
   /* ---- scene ---- */
   const quads: Quad[] = [];
+  let owner: Exhibit | undefined;
   function quad(a: V3, b: V3, c: V3, d: V3, color: number, emissive = 0) {
-    quads.push({ pts: [a, b, c, d], color, emissive });
+    quads.push({ pts: [a, b, c, d], color, emissive, owner });
   }
+  /** Screen bounding box of each exhibit's quads, refreshed every frame for hit-testing. */
+  const rects = new Map<Exhibit, Rect>();
   /** Axis-aligned box on the floor: top face plus the three faces the camera can see. */
   function box(x0: number, y0: number, x1: number, y1: number, z0: number, z1: number, side: number, top: number) {
     quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], top);
@@ -254,7 +262,11 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     quad([0, h, 0], [w, h, 0], [w, h, 0.18], [0, h, 0.18], BASEBOARD);
     quad([0, h, 0.18], [w, h, 0.18], [w, h + 0.2, 0.18], [0, h + 0.2, 0.18], WALL_TOP);
 
-    for (const e of map.exhibits) buildExhibit(e);
+    for (const e of map.exhibits) {
+      owner = e;
+      buildExhibit(e);
+    }
+    owner = undefined;
   }
 
   /** Placeholder geometry for each exhibit; phase 3 composites the real pieces over these. */
@@ -393,6 +405,7 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     for (const q of staticQuads) list.push({ q, d: depth(q) });
     for (const q of dyn) list.push({ q, d: depth(q) });
     list.sort((a, b) => b.d - a.d);
+    rects.clear();
     for (const { q } of list) drawQuad(o, q);
   }
 
@@ -412,14 +425,47 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
     o.fillStyle = `#${shade(q.color, Math.min(1.3, shadeK)).toString(16).padStart(6, "0")}`;
     o.beginPath();
     let first = true;
+    let r: Rect | undefined;
+    if (q.owner) {
+      r = rects.get(q.owner);
+      if (!r) rects.set(q.owner, (r = { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 }));
+    }
     for (const p of q.pts) {
       if (!project(p)) return;
       if (first) o.moveTo(P[0], P[1]);
       else o.lineTo(P[0], P[1]);
       first = false;
+      if (r) {
+        if (P[0] < r.x0) r.x0 = P[0];
+        if (P[0] > r.x1) r.x1 = P[0];
+        if (P[1] < r.y0) r.y0 = P[1];
+        if (P[1] > r.y1) r.y1 = P[1];
+      }
     }
     o.closePath();
     o.fill();
+  }
+
+  function exhibitAt(px: number, py: number) {
+    let best: Exhibit | null = null, area = Infinity;
+    for (const [e, r] of rects) {
+      if (px < r.x0 - 6 || px > r.x1 + 6 || py < r.y0 - 6 || py > r.y1 + 6) continue;
+      const a = (r.x1 - r.x0) * (r.y1 - r.y0);
+      if (a < area) {
+        area = a;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /** Cast a ray through a canvas point onto the floor plane z = 0. */
+  function floorAt(px: number, py: number) {
+    const sx = px - W / 2, sy = Hh / 2 - py;
+    const d: V3 = [fwd[0] * F + right[0] * sx + up[0] * sy, fwd[1] * F + right[1] * sx + up[1] * sy, fwd[2] * F + right[2] * sx + up[2] * sy];
+    if (d[2] >= -1e-6) return null;
+    const t = -eye[2] / d[2];
+    return { x: eye[0] + d[0] * t, y: eye[1] + d[1] * t };
   }
 
   /* ---- ASCII pass ---- */
@@ -689,8 +735,10 @@ export function createMuseum(canvas: HTMLCanvasElement, options: MuseumOptions =
       if (x || y) goal = null;
     },
     walkTo(x, y) {
-      goal = { x, y };
+      goal = { x: clamp(x, 0.5, map.room.w - 0.5), y: clamp(y, 0.8, map.room.h - 0.5) };
     },
+    exhibitAt,
+    floorAt,
     state,
   };
 }

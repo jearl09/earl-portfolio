@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { AsciiImage } from "./AsciiImage";
 import { Museum } from "./Museum";
+import { experimentById } from "@/data/experiments";
 import { BlackHole } from "./BlackHole";
 import { Hourglass } from "./Hourglass";
 import { Meadow } from "./Meadow";
@@ -12,40 +13,12 @@ const HOURGLASS_SOURCE_URL = "https://github.com/jearl09/earl-portfolio/blob/mai
 const MEADOW_SOURCE_URL = "https://github.com/jearl09/earl-portfolio/blob/main/src/lib/meadow.ts";
 const WINGS_SOURCE_URL = "https://github.com/jearl09/earl-portfolio/blob/main/src/lib/wings.ts";
 
-const notes = [
-  ["Render", "2D canvas, monospace glyphs, one string per row per colour"],
-  ["Physics", "Shadow, photon ring, Doppler-beamed disk, lensed far side"],
-  ["Motion", "Keplerian shear, shimmer, mouse parallax, bloom"],
-  ["Weight", "Zero dependencies, pauses offscreen, honours reduced motion"],
-];
-
-const hourglassNotes = [
-  ["Render", "Orthographic rays, raymarched signed distance fields, 96 \u00d7 66 cells"],
-  ["Model", "Caps, inset rings, three turned pillars, glass shell, volume-accurate sand"],
-  ["Time", "Top bulb holds what is left of the hour; it flips over at :00"],
-  ["Weight", "Zero dependencies, pauses offscreen, still frame under reduced motion"],
-];
-
-const meadowNotes = [
-  ["Render", "Vector stems, leaves and petals rasterised into a character grid every frame"],
-  ["Species", "Delphinium, aster, agapanthus, globe thistle, anemone, columbine, sea holly"],
-  ["Depth", "Far plants sit at the horizon, small and faded; near blades overlap the blooms"],
-  ["Motion", "Grass grows first, flowers open front to back, a breeze rolls left to right with a gust every nine seconds"],
-];
-
-const portraitNotes = [
-  ["Render", "Each cell averages the photo under it; brightness picks a glyph, the cell keeps the photo's colour"],
-  ["Edges", "A Sobel pass turns strong gradients into / \\ | - strokes so outlines stay crisp"],
-  ["Motion", "Characters decode in from the top when it scrolls into view; hover scrambles a ripple that settles back"],
-  ["Weight", "Renders once and stays still; a single frame under reduced motion"],
-];
-
-const wingsNotes = [
-  ["Source", "A photograph of a wing, cleaned once: levels, gamma, cutoff and an unsharp mask"],
-  ["Rig", "A mesh of 960 triangles skinned to shoulder, elbow and hand; the mirror image makes the left wing"],
-  ["Render", "Each 5px cell averages the warped photo; strong gradients become / \\ | - strokes"],
-  ["Shine", "The brightest cells bloom ivory into the dark around them; a band of light sweeps root to tip"],
-];
+const byId = (id: Parameters<typeof experimentById>[0]) => experimentById(id).notes;
+const notes = byId("blackhole");
+const hourglassNotes = byId("hourglass");
+const meadowNotes = byId("meadow");
+const portraitNotes = byId("portrait");
+const wingsNotes = byId("wings");
 
 export const PlayPage = () => {
   const [view, setView] = useState<"museum" | "list">("museum");
